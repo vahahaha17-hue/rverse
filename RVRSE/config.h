@@ -1,4 +1,4 @@
-#define PLUG_NAME "RVRSE"
+#define PLUG_NAME "Red Beard Riser"
 #define PLUG_MFR "RedBeardFX"
 #define PLUG_VERSION_HEX 0x00010100
 #define PLUG_VERSION_STR "1.1.0"
@@ -25,12 +25,12 @@
 #define PLUG_DOES_STATE_CHUNKS 1
 #define PLUG_HAS_UI 1
 #define PLUG_WIDTH 1024
-#define PLUG_HEIGHT 840
+#define PLUG_HEIGHT 920
 #define PLUG_FPS 60
 #define PLUG_SHARED_RESOURCES 0
 #define PLUG_HOST_RESIZE 1
 #define PLUG_MIN_WIDTH 800
-#define PLUG_MIN_HEIGHT 800
+#define PLUG_MIN_HEIGHT 860
 #define PLUG_MAX_WIDTH 8192
 #define PLUG_MAX_HEIGHT 8192
 

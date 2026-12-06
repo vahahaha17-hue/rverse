@@ -3,6 +3,8 @@
 #include "IPlug_include_in_plug_src.h"
 #include "IPlugPaths.h"
 #include "BufferUtils.h"
+#include "NoiseGenerator.h"
+#include "RiserFx.h"
 #include "Constants.h"
 #include "SampleLoader.h"
 #include "TransitionTiming.h"
@@ -16,6 +18,9 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <string>
+#include <vector>
 #include <thread>
 
 #if IPLUG_EDITOR
@@ -176,6 +181,43 @@ std::shared_ptr<rvrse::SampleData> BuildPlaybackSampleFromSource(
   return resampled;
 }
 
+/// Combine the sample hit and the synthesized noise hit for export (same rules as playback).
+static std::shared_ptr<rvrse::SampleData> BuildExportHit(
+  const std::shared_ptr<rvrse::SampleData>& sampleHit,
+  const std::shared_ptr<rvrse::SampleData>& noiseHit,
+  rvrse::EHitSource source)
+{
+  const bool useSample = source != rvrse::kHitNoise && sampleHit && sampleHit->IsLoaded();
+  const bool useNoise = source != rvrse::kHitSample && noiseHit && noiseHit->IsLoaded();
+  if (useSample && !useNoise)
+    return sampleHit;
+  if (!useSample && !useNoise)
+    return sampleHit;
+
+  auto combined = std::make_shared<rvrse::SampleData>();
+  const size_t n = std::max(useSample ? sampleHit->mLeft.size() : size_t(0),
+                            useNoise ? noiseHit->mLeft.size() : size_t(0));
+  combined->mLeft.assign(n, 0.0f);
+  combined->mRight.assign(n, 0.0f);
+  combined->mSampleRate = useSample ? sampleHit->mSampleRate : noiseHit->mSampleRate;
+  combined->mNumChannels = 2;
+  combined->mFileName = "hit";
+  if (useSample)
+    for (size_t i = 0; i < sampleHit->mLeft.size(); ++i)
+    {
+      combined->mLeft[i] += sampleHit->mLeft[i];
+      combined->mRight[i] += sampleHit->mRight[i];
+    }
+  if (useNoise)
+    for (size_t i = 0; i < noiseHit->mLeft.size(); ++i)
+    {
+      combined->mLeft[i] += noiseHit->mLeft[i];
+      combined->mRight[i] += noiseHit->mRight[i];
+    }
+  return combined;
+}
+
+
 std::shared_ptr<rvrse::SampleData> BuildTrimmedSampleCopy(
   const std::shared_ptr<rvrse::SampleData>& sample,
   const rvrse::TrimRangeFrames& range)
@@ -275,7 +317,8 @@ public:
   {
     Play = 0,
     Stop,
-    Export
+    Export,
+    Load
   };
 
   IconButtonControl(const IRECT& bounds, EIcon icon, const IColor& accent, IActionFunction aF)
@@ -293,7 +336,7 @@ public:
     const float contrast = disabled ? -GRAYED_ALPHA : 0.f;
     const IRECT buttonRect = mRECT.GetPadded(-1.f);
 
-    IColor fill = active ? mAccent.WithOpacity(0.9f) : rvrse::gui::kColorDarkGrey.WithOpacity(0.45f);
+    IColor fill = active ? mAccent.WithOpacity(0.9f) : IColor(255, 0x25, 0x2C, 0x45);
     if (!active && mMouseIsOver && !disabled)
       fill = mAccent.WithOpacity(0.18f);
 
@@ -319,6 +362,22 @@ public:
     {
       const float stopSide = iconRect.W() * 0.62f;
       g.FillRect(iconColor, iconRect.GetCentredInside(stopSide, stopSide));
+    }
+    else if (mIcon == EIcon::Load)
+    {
+      const float lineY = iconRect.B - iconRect.H() * 0.2f;
+      const float lineLeft = iconRect.L + iconRect.W() * 0.18f;
+      const float lineRight = iconRect.R - iconRect.W() * 0.18f;
+      const float stemX = iconRect.MW();
+      const float stemTop = iconRect.T + iconRect.H() * 0.14f;
+      const float stemBottom = lineY - iconRect.H() * 0.12f;
+      const float wingSpan = iconRect.W() * 0.18f;
+      const float wingBottom = stemTop + iconRect.H() * 0.16f;
+
+      g.DrawLine(iconColor, lineLeft, lineY, lineRight, lineY, nullptr, 1.5f);
+      g.DrawLine(iconColor, stemX, stemTop, stemX, stemBottom, nullptr, 1.5f);
+      g.DrawLine(iconColor, stemX - wingSpan, wingBottom, stemX, stemTop, nullptr, 1.5f);
+      g.DrawLine(iconColor, stemX + wingSpan, wingBottom, stemX, stemTop, nullptr, 1.5f);
     }
     else
     {
@@ -469,29 +528,33 @@ public:
   }
 };
 
-/// Show the controls of one editor page (0 = RISER, 1 = TAIL) and hide the other.
-void ApplyPageVisibility(IGraphics* pGraphics, int page)
+/// Set a parameter (plain value) through the control that owns it, as a user edit.
+void SetParamViaControl(IGraphics* pGraphics, int tag, double plainValue)
 {
-  if (!pGraphics)
+  IControl* pCtrl = pGraphics ? pGraphics->GetControlWithTag(tag) : nullptr;
+  if (!pCtrl)
     return;
+  const IParam* pParam = pCtrl->GetParam();
+  const int paramIdx = pCtrl->GetParamIdx();
+  if (!pParam || paramIdx < 0)
+    return;
+  auto* pDelegate = pCtrl->GetDelegate();
+  pDelegate->BeginInformHostOfParamChangeFromUI(paramIdx);
+  pCtrl->SetValueFromUserInput(pParam->ToNormalized(plainValue));
+  pDelegate->EndInformHostOfParamChangeFromUI(paramIdx);
+}
 
-  static constexpr int kRiserPageTags[] = {
-    kCtrlTagRiserSectionLabel, kCtrlTagStutterRate, kCtrlTagStutterDepth, kCtrlTagRiserVolume,
-    kCtrlTagOfflineSectionLabel, kCtrlTagLush, kCtrlTagRiserLength, kCtrlTagFadeIn,
-    kCtrlTagRiserRelease, kCtrlTagShapeSectionLabel, kCtrlTagCharacter, kCtrlTagLoudness,
-    kCtrlTagTensionTarget, kCtrlTagTensionRate, kCtrlTagTensionDepth, kCtrlTagGateRegion,
-    kCtrlTagGateRate};
-  static constexpr int kTailPageTags[] = {
-    kCtrlTagHitSectionLabel, kCtrlTagHitVolume, kCtrlTagHitPreview, kCtrlTagPostTail};
-
-  for (const int tag : kRiserPageTags)
-    if (auto* pCtrl = pGraphics->GetControlWithTag(tag))
-      pCtrl->Hide(page != 0);
-  for (const int tag : kTailPageTags)
-    if (auto* pCtrl = pGraphics->GetControlWithTag(tag))
-      pCtrl->Hide(page != 1);
-
-  pGraphics->SetAllControlsDirty();
+/// Raised silver / selected orange button look shared by the custom controls.
+void DrawRaisedButton(IGraphics& g, const IRECT& r, bool selected, float radius)
+{
+  g.PathRoundRect(r, radius);
+  if (selected)
+    g.PathFill(IPattern::CreateLinearGradient(r.L, r.T, r.L, r.B,
+      {IColorStop(IColor(255, 0xFF, 0xB8, 0x65), 0.f), IColorStop(IColor(255, 0xFF, 0x8A, 0x1F), 1.f)}));
+  else
+    g.PathFill(IPattern::CreateLinearGradient(r.L, r.T, r.L, r.B,
+      {IColorStop(IColor(255, 0xFF, 0xFF, 0xFF), 0.f), IColorStop(IColor(255, 0xD3, 0xD9, 0xE5), 1.f)}));
+  g.DrawRoundRect(selected ? IColor(255, 0xD9, 0x5F, 0x0E) : IColor(255, 0x9A, 0xA4, 0xBA), r, radius, nullptr, 1.f);
 }
 
 /// One-button toggle for the post-hit reverb tail: red = tail on, black = tail off.
@@ -535,6 +598,256 @@ public:
       SetValue(delta > 0.0f ? 1.0 : 0.0);
       SetDirty(true);
     }
+  }
+};
+
+/// Tab strip: click selects, double-click switches the section on/off.
+/// Colours: selected = orange, not selected = silver; the bottom stripe is green (ON) or red (OFF)
+/// (the stripe is only drawn when a state callback is given).
+class PageTabsControl final : public IControl
+{
+public:
+  using StateFunc = std::function<bool(int)>;
+  using IndexFunc = std::function<void(int)>;
+
+  PageTabsControl(const IRECT& bounds, std::vector<const char*> labels, int selected,
+                  StateFunc isOn, IndexFunc onSelect, IndexFunc onToggle)
+  : IControl(bounds)
+  , mLabels(std::move(labels))
+  , mSelected(selected)
+  , mIsOn(std::move(isOn))
+  , mOnSelect(std::move(onSelect))
+  , mOnToggle(std::move(onToggle))
+  {
+    if (mIsOn)
+      SetTooltip("Click: open the page. Double-click: switch the section on / off "
+                 "(green stripe = on, red stripe = off)");
+  }
+
+  void SetSelected(int idx) { mSelected = idx; SetDirty(false); }
+
+  void Draw(IGraphics& g) override
+  {
+    const int count = static_cast<int>(mLabels.size());
+    for (int i = 0; i < count; ++i)
+    {
+      const IRECT cell = mRECT.GetGridCell(i, 1, count).GetPadded(-3.f);
+      const bool selected = (i == mSelected);
+      const bool on = mIsOn ? mIsOn(i) : true;
+
+      DrawRaisedButton(g, cell, selected, 7.f);
+      const IColor textColor = selected ? IColor(255, 0xFF, 0xFF, 0xFF) : rvrse::gui::kColorTextPrimary;
+      g.DrawText(IText(16, on ? textColor : textColor.WithOpacity(0.45f), "Roboto-Bold",
+                       EAlign::Center, EVAlign::Middle), mLabels[static_cast<size_t>(i)], cell.GetVShifted(-2.f));
+      if (mIsOn)
+        g.FillRoundRect(on ? rvrse::gui::kColorTabOn : rvrse::gui::kColorTabOff,
+                        IRECT(cell.L + 10.f, cell.B - 6.f, cell.R - 10.f, cell.B - 2.f), 2.f);
+    }
+  }
+
+  void OnMouseDown(float x, float y, const IMouseMod& mod) override
+  {
+    (void) y;
+    (void) mod;
+    mSelected = TabAt(x);
+    if (mOnSelect)
+      mOnSelect(mSelected);
+    SetDirty(false);
+  }
+
+  void OnMouseDblClick(float x, float y, const IMouseMod& mod) override
+  {
+    (void) y;
+    (void) mod;
+    if (mOnToggle)
+      mOnToggle(TabAt(x));
+    SetDirty(false);
+  }
+
+private:
+  int TabAt(float x) const
+  {
+    const int count = std::max(1, static_cast<int>(mLabels.size()));
+    const int idx = static_cast<int>((x - mRECT.L) / mRECT.W() * static_cast<float>(count));
+    return std::clamp(idx, 0, count - 1);
+  }
+
+  std::vector<const char*> mLabels;
+  int mSelected = 0;
+  StateFunc mIsOn;
+  IndexFunc mOnSelect;
+  IndexFunc mOnToggle;
+};
+
+/// Raised on/off button bound to a parameter (on = value above 0.5; works for Off/On enums and
+/// for the Loudness enum, where anything but Off counts as on).
+class ToggleButtonControl final : public IControl
+{
+public:
+  ToggleButtonControl(const IRECT& bounds, int paramIdx, const char* label, const char* tooltip,
+                      std::function<void()> onChange = nullptr)
+  : IControl(bounds, paramIdx)
+  , mLabel(label)
+  , mOnChange(std::move(onChange))
+  {
+    SetTooltip(tooltip);
+  }
+
+  void Draw(IGraphics& g) override
+  {
+    const bool on = IsOn();
+    DrawRaisedButton(g, mRECT, on, 6.f);
+    g.DrawText(IText(13, on ? IColor(255, 0xFF, 0xFF, 0xFF) : rvrse::gui::kColorTextPrimary, "Roboto-Bold",
+                     EAlign::Center, EVAlign::Middle), mLabel.c_str(), mRECT);
+  }
+
+  void OnMouseDown(float x, float y, const IMouseMod& mod) override
+  {
+    (void) x;
+    (void) y;
+    (void) mod;
+    const IParam* pParam = GetParam();
+    if (!pParam)
+      return;
+    const int paramIdx = GetParamIdx();
+    auto* pDelegate = GetDelegate();
+    pDelegate->BeginInformHostOfParamChangeFromUI(paramIdx);
+    SetValueFromUserInput(pParam->ToNormalized(IsOn() ? 0.0 : 1.0));
+    pDelegate->EndInformHostOfParamChangeFromUI(paramIdx);
+    SetDirty(false);
+    if (mOnChange)
+      mOnChange();
+  }
+
+private:
+  bool IsOn() const
+  {
+    const IParam* pParam = GetParam();
+    return pParam && pParam->Value() > 0.5;
+  }
+
+  std::string mLabel;
+  std::function<void()> mOnChange;
+};
+
+/// Raised push button that runs an action on click.
+class ActionButtonControl final : public IControl
+{
+public:
+  ActionButtonControl(const IRECT& bounds, const char* label, const char* tooltip,
+                      std::function<void(IControl*)> action)
+  : IControl(bounds)
+  , mLabel(label)
+  , mAction(std::move(action))
+  {
+    SetTooltip(tooltip);
+  }
+
+  void Draw(IGraphics& g) override
+  {
+    DrawRaisedButton(g, mRECT, mPressed, 6.f);
+    g.DrawText(IText(13, mPressed ? IColor(255, 0xFF, 0xFF, 0xFF) : rvrse::gui::kColorTextPrimary, "Roboto-Bold",
+                     EAlign::Center, EVAlign::Middle), mLabel.c_str(), mRECT);
+  }
+
+  void OnMouseDown(float x, float y, const IMouseMod& mod) override
+  {
+    (void) x;
+    (void) y;
+    (void) mod;
+    mPressed = true;
+    SetDirty(false);
+  }
+
+  void OnMouseUp(float x, float y, const IMouseMod& mod) override
+  {
+    (void) mod;
+    mPressed = false;
+    SetDirty(false);
+    if (mRECT.Contains(x, y) && mAction)
+      mAction(this);
+  }
+
+private:
+  std::string mLabel;
+  std::function<void(IControl*)> mAction;
+  bool mPressed = false;
+};
+
+/// Check box "follow the DAW tempo": checked = Manual BPM is 0 (host tempo), unchecked = typed BPM.
+class BpmSyncControl final : public IControl
+{
+public:
+  BpmSyncControl(const IRECT& bounds, int paramIdx)
+  : IControl(bounds, paramIdx)
+  {
+    SetTooltip("Checked: the speed follows the DAW tempo. Unchecked: type your own BPM in the box on the left.");
+  }
+
+  void Draw(IGraphics& g) override
+  {
+    const IRECT box = mRECT.GetCentredInside(20.f, 20.f);
+    g.FillRoundRect(IColor(255, 0x25, 0x2C, 0x45), box, 4.f);
+    g.DrawRoundRect(rvrse::gui::kColorGold, box, 4.f, nullptr, 1.5f);
+    if (IsHostSync())
+    {
+      g.DrawLine(rvrse::gui::kColorGold, box.L + 4.5f, box.MH() + 0.5f, box.MW() - 1.f, box.B - 5.f, nullptr, 2.f);
+      g.DrawLine(rvrse::gui::kColorGold, box.MW() - 1.f, box.B - 5.f, box.R - 4.f, box.T + 5.f, nullptr, 2.f);
+    }
+  }
+
+  void OnMouseDown(float x, float y, const IMouseMod& mod) override
+  {
+    (void) x;
+    (void) y;
+    (void) mod;
+    const IParam* pParam = GetParam();
+    if (!pParam)
+      return;
+    const int paramIdx = GetParamIdx();
+    auto* pDelegate = GetDelegate();
+    const double next = IsHostSync() ? 120.0 : 0.0;
+    pDelegate->BeginInformHostOfParamChangeFromUI(paramIdx);
+    SetValueFromUserInput(pParam->ToNormalized(next));
+    pDelegate->EndInformHostOfParamChangeFromUI(paramIdx);
+    // Keep the BPM number box (same parameter) in step with the check box.
+    if (IControl* pBox = GetUI()->GetControlWithTag(kCtrlTagManualBpm))
+      pBox->SetValueFromDelegate(pParam->ToNormalized(next));
+    SetDirty(false);
+  }
+
+private:
+  bool IsHostSync() const
+  {
+    const IParam* pParam = GetParam();
+    return !pParam || pParam->Value() < 0.5;
+  }
+};
+
+/// Footer logo: orange RBR badge (Red Beard Riser) and a graphite headphones icon.
+class FooterLogoControl final : public IControl
+{
+public:
+  explicit FooterLogoControl(const IRECT& bounds)
+  : IControl(bounds)
+  {
+    SetTooltip("Red Beard Riser");
+  }
+
+  void Draw(IGraphics& g) override
+  {
+    const IRECT badge = IRECT(mRECT.L, mRECT.MH() - 15.f, mRECT.L + 54.f, mRECT.MH() + 15.f);
+    DrawRaisedButton(g, badge, true, 7.f);
+    g.DrawText(IText(17, IColor(255, 0xFF, 0xFF, 0xFF), "Roboto-Bold", EAlign::Center, EVAlign::Middle),
+               "RBR", badge);
+
+    const IColor graphite(255, 0x3A, 0x41, 0x52);
+    const float cx = badge.R + 34.f;
+    const float cy = mRECT.MH() + 3.f;
+    const float r = 12.f;
+    g.DrawArc(graphite, cx, cy, r, -90.f, 90.f, nullptr, 3.f);
+    g.FillRoundRect(graphite, IRECT(cx - r - 4.f, cy - 1.f, cx - r + 3.f, cy + 10.f), 3.f);
+    g.FillRoundRect(graphite, IRECT(cx + r - 3.f, cy - 1.f, cx + r + 4.f, cy + 10.f), 3.f);
   }
 };
 
@@ -713,7 +1026,7 @@ RVRSE::RVRSE(const InstanceInfo& info)
     "Matrix", "Room", "Hall", "Plate"
   });
   GetParam(kParamTensionTarget)->InitEnum("Tension Target", rvrse::kTensionTargetDefault, {
-    "Off", "Volume", "Filter"
+    "Off", "Volume", "Filter", "Pan"
   });
   GetParam(kParamTensionRate)->InitEnum("Tension Rate", rvrse::kTensionRateDefault, {
     rvrse::kTensionRateLabels[0], rvrse::kTensionRateLabels[1],
@@ -737,6 +1050,83 @@ RVRSE::RVRSE(const InstanceInfo& info)
     IParam::kFlagCannotAutomate);
   // Manual BPM override: 0 = follow the host tempo, otherwise 20–300 BPM.
   GetParam(kParamManualBpm)->InitDouble("Manual BPM", 0.0, 0.0, rvrse::kManualBpmMax, 1.0, "BPM");
+
+  // --- Red Beard Riser additions (appended; state chunk v4) ---
+  GetParam(kParamRiserOn)->InitEnum("Riser On", 1, { "Off", "On" });
+  GetParam(kParamNoiseOn)->InitEnum("Noise On", 0, { "Off", "On" });
+  GetParam(kParamFxOn)->InitEnum("FX On", 1, { "Off", "On" });
+
+  GetParam(kParamRevDecay)->InitDouble("Reverb Decay", 100.0, 0.0, 100.0, 0.1, "%");
+  GetParam(kParamRevPreDelay)->InitDouble("Reverb Pre-delay", 0.0, 0.0, rvrse::kReverbPreDelayMaxMs, 1.0, "ms");
+  GetParam(kParamRevLowCut)->InitDouble("Reverb Low Cut", 20.0, 20.0, 1000.0, 1.0, "Hz",
+    0, "", IParam::ShapeExp());
+  GetParam(kParamRevHighCut)->InitDouble("Reverb High Cut", 20000.0, 1000.0, 20000.0, 1.0, "Hz",
+    0, "", IParam::ShapeExp());
+  GetParam(kParamRevMix)->InitDouble("Reverb Mix", 100.0, 0.0, 100.0, 0.1, "%");
+
+  GetParam(kParamDelayType)->InitEnum("Delay Type", rvrse::kDelayTypeDefault, {
+    rvrse::kDelayTypeLabels[0], rvrse::kDelayTypeLabels[1], rvrse::kDelayTypeLabels[2]
+  });
+  GetParam(kParamDelayNote)->InitEnum("Delay Time (note)", rvrse::kDelayNoteDefault, {
+    "1/2", "1/2T", "1/2D", "1/4", "1/4T", "1/4D", "1/8", "1/8T", "1/8D",
+    "1/16", "1/16T", "1/16D", "1/32", "1/32T", "1/32D"
+  });
+  GetParam(kParamDelayMs)->InitDouble("Delay Time (ms)", rvrse::kDelayDefaultMs,
+    rvrse::kDelayMinMs, rvrse::kDelayMaxMs, 1.0, "ms", 0, "", IParam::ShapeExp());
+  GetParam(kParamDelaySync)->InitEnum("Delay Sync", 1, { "Off", "On" });
+  GetParam(kParamDelayFeedback)->InitDouble("Delay Feedback", 35.0, 0.0, 92.0, 0.1, "%");
+  GetParam(kParamDelayLowCut)->InitDouble("Delay Low Cut", 20.0, 20.0, 2000.0, 1.0, "Hz",
+    0, "", IParam::ShapeExp());
+  GetParam(kParamDelayHighCut)->InitDouble("Delay High Cut", 20000.0, 1000.0, 20000.0, 1.0, "Hz",
+    0, "", IParam::ShapeExp());
+  GetParam(kParamDelayMix)->InitDouble("Delay Mix", 0.0, 0.0, 100.0, 0.1, "%");
+
+  GetParam(kParamLfoShape)->InitEnum("LFO Shape", rvrse::kLfoShapeDefault, {
+    rvrse::kLfoShapeLabels[0], rvrse::kLfoShapeLabels[1], rvrse::kLfoShapeLabels[2],
+    rvrse::kLfoShapeLabels[3], rvrse::kLfoShapeLabels[4], rvrse::kLfoShapeLabels[5]
+  });
+  GetParam(kParamLfoFilterType)->InitEnum("LFO Filter Type", 0, { "LP", "BP", "HP" });
+  GetParam(kParamFxApplyRiser)->InitEnum("FX Apply Riser", 1, { "Off", "On" });
+  GetParam(kParamFxApplyNoise)->InitEnum("FX Apply Noise", 1, { "Off", "On" });
+
+  GetParam(kParamNoiseType)->InitEnum("Noise Type", rvrse::kNoiseWhite, {
+    "White", "Pink", "Brown", "Blue", "Dust", "Crackle", "Wind", "My noise"
+  });
+  GetParam(kParamNoiseFilterType)->InitEnum("Noise Filter", 0, { "LP", "BP", "HP" });
+  GetParam(kParamNoiseStartHz)->InitDouble("Noise Start Cutoff", rvrse::kNoiseStartHzDefault,
+    rvrse::kNoiseMinHz, rvrse::kNoiseMaxHz, 1.0, "Hz", 0, "", IParam::ShapeExp());
+  GetParam(kParamNoiseEndHz)->InitDouble("Noise End Cutoff", rvrse::kNoiseEndHzDefault,
+    rvrse::kNoiseMinHz, rvrse::kNoiseMaxHz, 1.0, "Hz", 0, "", IParam::ShapeExp());
+  GetParam(kParamNoiseResonance)->InitDouble("Noise Resonance", 40.0, 0.0, 100.0, 0.1, "%");
+  GetParam(kParamNoiseSlope)->InitEnum("Noise Slope", rvrse::kNoiseSlopeDefault, { "12 dB", "24 dB" });
+  GetParam(kParamNoiseDrive)->InitDouble("Noise Drive", 15.0, 0.0, 100.0, 0.1, "%");
+  GetParam(kParamNoiseCurve)->InitEnum("Noise Curve", rvrse::kNoiseCurveDefault, {
+    "Linear", "Slow", "Fast", "S-curve", "Late"
+  });
+  GetParam(kParamNoiseLength)->InitEnum("Noise Length", rvrse::kNoiseLengthDefault, {
+    "1 bar", "2 bars", "3 bars", "4 bars", "6 bars", "8 bars", "12 bars", "16 bars"
+  });
+  GetParam(kParamNoiseVolume)->InitDouble("Noise Volume", -6.0,
+    rvrse::kNoiseVolumeMinDb, rvrse::kNoiseVolumeMaxDb, 0.1, "dB");
+  GetParam(kParamNoiseGrow)->InitDouble("Noise Grow", 60.0, 0.0, 100.0, 0.1, "%");
+  GetParam(kParamNoiseWobble)->InitDouble("Noise Wobble", 0.0, 0.0, 100.0, 0.1, "%");
+  GetParam(kParamNoiseMotion)->InitDouble("Noise Motion", 30.0, 0.0, 100.0, 0.1, "%");
+  GetParam(kParamNoiseFxReverb)->InitEnum("Noise FX Reverb", 0, { "Off", "On" });
+  GetParam(kParamNoiseFxDelay)->InitEnum("Noise FX Delay", 0, { "Off", "On" });
+
+  GetParam(kParamHitSource)->InitEnum("Hit Source", rvrse::kHitSample, {
+    "Sample", "Noise", "Both"
+  });
+  GetParam(kParamNHitAttack)->InitDouble("Noise Hit Attack", 10.0, 0.0, 100.0, 0.1, "%");
+  GetParam(kParamNHitSub)->InitDouble("Noise Hit Sub", 50.0, 0.0, 100.0, 0.1, "%");
+  GetParam(kParamNHitSubPitch)->InitDouble("Noise Hit Sub Pitch", rvrse::kNoiseHitSubPitchDefaultHz,
+    rvrse::kNoiseHitSubPitchMinHz, rvrse::kNoiseHitSubPitchMaxHz, 1.0, "Hz");
+  GetParam(kParamNHitShape)->InitEnum("Noise Hit Shape", 0, {
+    "Boom", "Snap", "Crash", "Swell", "Gated"
+  });
+  GetParam(kParamNHitDecay)->InitEnum("Noise Hit Decay", rvrse::kNoiseHitDecayDefault, {
+    "1/16", "1/8", "1/4", "1/2", "1"
+  });
   for (int presetIdx = 0; presetIdx < rvrse::kNumPresetEntries; ++presetIdx)
   {
     const std::string presetName = rvrse::GetPresetDisplayName(presetIdx);
@@ -762,7 +1152,7 @@ RVRSE::RVRSE(const InstanceInfo& info)
     const float footerH  = std::max(kFooterHeight, kFooterHeight * scaleY);
     // Panels need a minimum height for their fixed-layout knobs/labels
     // (real-time knobs, offline knobs and the SHAPE section below them)
-    constexpr float kMinPanelH = 530.f;
+    constexpr float kMinPanelH = 470.f;
     // At or above default size: waveform scales proportionally.
     // When shrinking: waveform absorbs squeeze to protect panels.
     const float fixedH   = headerH + footerH + gap * 4.f;
@@ -785,229 +1175,257 @@ RVRSE::RVRSE(const InstanceInfo& info)
     const auto waveformDisplayBounds = [](const IRECT& rect) {
       return rect.GetPadded(-6.f);
     };
-    const auto waveformTransportBounds = [](const IRECT& rect) {
-      return rect.GetPadded(-6.f).GetFromBottom(38.f).GetVShifted(8.f);
+    // ── Layout table: every control gets a rectangle, a page and (NOISE page) a mode ──────────
+    // page: -1 = always visible, 0 = RISER, 1 = TAIL, 2 = NOISE, 3 = FX, 99 = never shown.
+    // mode: -1 = both, 0 = noise riser, 1 = noise hit (NOISE page only).
+    constexpr int kPageRiser = 0, kPageTail = 1, kPageNoise = 2, kPageFx = 3, kPageNever = 99;
+    std::array<IRECT, kNumCtrlTags> R {};
+    std::array<bool, kNumCtrlTags> hasRect {};
+    mUiPage.fill(-1);
+    mUiMode.fill(-1);
+    const auto setRect = [&](int tag, const IRECT& r, int page = -1, int mode = -1) {
+      const size_t i = static_cast<size_t>(tag);
+      R[i] = r;
+      hasRect[i] = true;
+      mUiPage[i] = page;
+      mUiMode[i] = mode;
     };
-    const auto waveformTransportBackgroundBounds = [](const IRECT& rect) {
-      return rect.GetCentredInside(175.f, 25.f);
+    // n cells in a row, each w × h, centred in its slot
+    const auto cellOf = [](const IRECT& row, int i, int n, float w, float h) {
+      return row.GetGridCell(i, 1, n).GetCentredInside(w, h);
     };
-    const auto transportButtonBounds = [](const IRECT& rect, int idx) {
-      constexpr float kButtonWidth = 70.f;
-      constexpr float kButtonHeight = 20.f;
-      constexpr float kButtonGap = 10.f;
-      const IRECT cluster = rect.GetCentredInside(kButtonWidth * 2.f + kButtonGap, kButtonHeight);
-      return (idx == 0) ? cluster.GetFromLeft(kButtonWidth) : cluster.GetFromRight(kButtonWidth);
-    };
-    const auto headerActionClusterBounds = [](const IRECT& rect) {
-      return rect.GetCentredInside(200.f, 34.f).GetVShifted(1.f);
-    };
-    const auto loadButtonBounds = [&](const IRECT& rect) {
-      return headerActionClusterBounds(rect).GetFromLeft(160.f);
-    };
-    const auto exportButtonBounds = [&](const IRECT& rect) {
-      return headerActionClusterBounds(rect).GetFromRight(34.f).GetCentredInside(30.f, 30.f);
-    };
-    const auto exportStatusBounds = [&](const IRECT& rect) {
-      return rect.GetFromBottom(headerH * 0.36f).GetCentredInside(240.f, 14.f).GetHShifted(140.f).GetVShifted(-13.f);
+    // card-relative rectangle (left/top offsets, right/bottom offsets measured from the card edges)
+    const auto inCard = [](const IRECT& c, float l, float t, float r, float bt) {
+      return IRECT(c.L + l, c.T + t, c.R - r, c.T + bt);
     };
 
-    // ── Main panel geometry (shared by first-time setup and the resize path) ──
-    // Top strip: [RISER|TAIL tabs] ............ [PRESET] [BPM]
-    // RISER page: left column = real-time + offline knobs, right column = SHAPE controls.
-    // TAIL page: hit volume, tail button and the hit waveform preview.
-    struct ShapeLayout
+    // Header: [PRESET] [Play] [Load] sample name / BPM ........ [BPM box] [DAW sync] [Export]
     {
-      IRECT tabs, preset, manualBpm;
-      IRECT rtLabel, rtKnob[3], offLabel, offKnob[4];
-      IRECT label, character, loudness;
-      IRECT tensionTarget, tensionRate, tensionDepth, gateRegion, gateStep;
-      IRECT hitLabel, hitVol, postTail, hitPreview;
-    };
-    const ShapeLayout shapeLayout = [&]() {
-      constexpr float kTopH = 44.f;
-      constexpr float kSlicePad = 4.f;
-      const IRECT inner = riserRect.GetPadded(-8.f);
-      const IRECT strip = inner.GetFromTop(kTopH);
-      const IRECT content = inner.GetReducedFromTop(kTopH + 12.f);
-      const IRECT leftCol = content.GetFromLeft(content.W() * 0.52f - 6.f);
-      const IRECT rightCol = content.GetFromRight(content.W() * 0.48f - 6.f);
-      const auto slice = [&](const IRECT& r, float a, float c) {
-        return IRECT(r.L + r.W() * a + kSlicePad, r.T, r.L + r.W() * c - kSlicePad, r.B);
+      const float hT = headerRect.T;
+      const float hB = headerRect.B;
+      const IRECT bpmSyncRect = IRECT(headerRect.R - 46.f - 32.f, hT + 20.f, headerRect.R - 46.f - 8.f, hT + 44.f);
+      const IRECT bpmBoxRect = IRECT(bpmSyncRect.L - 98.f, hT + 16.f, bpmSyncRect.L - 8.f, hT + 48.f);
+      setRect(kCtrlTagHeaderPanel, headerRect);
+      setRect(kCtrlTagWaveformPanel, waveformRect);
+      setRect(kCtrlTagWaveformDisplay, waveformDisplayBounds(waveformRect));
+      setRect(kCtrlTagRiserPanel, riserRect);
+      setRect(kCtrlTagHitPanel, hitRect, kPageNever);
+      setRect(kCtrlTagFooterPanel, footerRect);
+      setRect(kCtrlTagLogo, footerRect.GetPadded(-10.f).GetFromLeft(130.f));
+      setRect(kCtrlTagDropOverlay, b);
+      setRect(kCtrlTagTitle, IRECT(0.f, 0.f, 1.f, 1.f));
+      setRect(kCtrlTagPreset, IRECT(headerRect.L + 12.f, hT + 14.f, headerRect.L + 272.f, hB - 14.f));
+      setRect(kCtrlTagPreviewPlay, IRECT(headerRect.L + 282.f, hT + 15.f, headerRect.L + 316.f, hT + 49.f));
+      setRect(kCtrlTagLoadButton, IRECT(headerRect.L + 324.f, hT + 15.f, headerRect.L + 358.f, hT + 49.f));
+      setRect(kCtrlTagPreviewStop, IRECT(0.f, 0.f, 1.f, 1.f), kPageNever);
+      setRect(kCtrlTagPreviewTransportBg, IRECT(0.f, 0.f, 1.f, 1.f), kPageNever);
+      setRect(kCtrlTagSampleName, IRECT(headerRect.L + 372.f, hT + 8.f, headerRect.L + 620.f, hT + 34.f));
+      setRect(kCtrlTagBPMDisplay, IRECT(headerRect.L + 372.f, hT + 34.f, headerRect.L + 620.f, hT + 56.f));
+      setRect(kCtrlTagExportStatus, IRECT(bpmBoxRect.L - 250.f, hT + 22.f, bpmBoxRect.L - 8.f, hT + 42.f));
+      setRect(kCtrlTagManualBpm, bpmBoxRect);
+      setRect(kCtrlTagBpmSync, bpmSyncRect);
+      setRect(kCtrlTagExportButton, IRECT(headerRect.R - 46.f, hT + 15.f, headerRect.R - 12.f, hT + 49.f));
+    }
+
+    // Main panel: page tabs on top, card blocks below
+    const IRECT inner = riserRect.GetPadded(-10.f);
+    const IRECT content = inner.GetReducedFromTop(54.f);
+    const IRECT leftCol = content.GetFromLeft(content.W() * 0.5f - 5.f);
+    const IRECT rightCol = content.GetFromRight(content.W() * 0.5f - 5.f);
+    setRect(kCtrlTagPageTabs, inner.GetFromTop(42.f).GetCentredInside(std::min(640.f, inner.W()), 42.f));
+
+    // ── RISER page ──
+    {
+      const IRECT card = leftCol.GetFromTop(232.f);
+      setRect(kCtrlTagCardRiser, card, kPageRiser);
+      setRect(kCtrlTagRiserSectionLabel, card.GetFromTop(30.f), kPageRiser);
+      const IRECT row = card.GetReducedFromTop(30.f).GetFromTop(150.f);
+      setRect(kCtrlTagStutterRate, cellOf(row, 0, 3, 130.f, 150.f), kPageRiser);
+      setRect(kCtrlTagStutterDepth, cellOf(row, 1, 3, 130.f, 150.f), kPageRiser);
+      setRect(kCtrlTagRiserVolume, cellOf(row, 2, 3, 130.f, 150.f), kPageRiser);
+      setRect(kCtrlTagAutoGain, card.GetFromBottom(40.f).GetCentredInside(150.f, 28.f), kPageRiser);
+
+      const IRECT sound = leftCol.GetReducedFromTop(240.f).GetFromTop(184.f);
+      setRect(kCtrlTagCardSound, sound, kPageRiser);
+      setRect(kCtrlTagOfflineSectionLabel, sound.GetFromTop(30.f), kPageRiser);
+      const IRECT soundRow = sound.GetReducedFromTop(34.f).GetFromTop(136.f);
+      setRect(kCtrlTagLush, cellOf(soundRow, 0, 4, 96.f, 120.f), kPageRiser);
+      setRect(kCtrlTagRiserLength, cellOf(soundRow, 1, 4, 96.f, 120.f), kPageRiser);
+      setRect(kCtrlTagFadeIn, cellOf(soundRow, 2, 4, 96.f, 120.f), kPageRiser);
+      setRect(kCtrlTagRiserRelease, cellOf(soundRow, 3, 4, 96.f, 120.f), kPageRiser);
+
+      const IRECT rev = rightCol.GetFromTop(190.f);
+      setRect(kCtrlTagCardReverb, rev, kPageRiser);
+      setRect(kCtrlTagShapeSectionLabel, rev.GetFromTop(30.f), kPageRiser);
+      setRect(kCtrlTagCharacter, inCard(rev, 12.f, 34.f, 12.f, 74.f), kPageRiser);
+      const IRECT revRow = inCard(rev, 6.f, 80.f, 6.f, 184.f);
+      setRect(kCtrlTagRevDecay, cellOf(revRow, 0, 5, 84.f, 100.f), kPageRiser);
+      setRect(kCtrlTagRevPreDelay, cellOf(revRow, 1, 5, 84.f, 100.f), kPageRiser);
+      setRect(kCtrlTagRevLowCut, cellOf(revRow, 2, 5, 84.f, 100.f), kPageRiser);
+      setRect(kCtrlTagRevHighCut, cellOf(revRow, 3, 5, 84.f, 100.f), kPageRiser);
+      setRect(kCtrlTagRevMix, cellOf(revRow, 4, 5, 84.f, 100.f), kPageRiser);
+
+      const IRECT del = rightCol.GetReducedFromTop(198.f).GetFromTop(190.f);
+      setRect(kCtrlTagCardDelay, del, kPageRiser);
+      setRect(kCtrlTagDelayLabel, del.GetFromTop(30.f), kPageRiser);
+      const IRECT typeRect = IRECT(del.L + 12.f, del.T + 34.f, del.L + 12.f + (del.W() - 24.f) * 0.66f, del.T + 74.f);
+      setRect(kCtrlTagDelayType, typeRect, kPageRiser);
+      setRect(kCtrlTagDelaySync, IRECT(typeRect.R + 12.f, del.T + 40.f, del.R - 12.f, del.T + 68.f), kPageRiser);
+      const IRECT delRow = inCard(del, 6.f, 80.f, 6.f, 184.f);
+      setRect(kCtrlTagDelayNote, cellOf(delRow, 0, 5, 84.f, 100.f), kPageRiser);
+      setRect(kCtrlTagDelayMs, cellOf(delRow, 0, 5, 84.f, 100.f), kPageRiser);
+      setRect(kCtrlTagDelayFeedback, cellOf(delRow, 1, 5, 84.f, 100.f), kPageRiser);
+      setRect(kCtrlTagDelayLowCut, cellOf(delRow, 2, 5, 84.f, 100.f), kPageRiser);
+      setRect(kCtrlTagDelayHighCut, cellOf(delRow, 3, 5, 84.f, 100.f), kPageRiser);
+      setRect(kCtrlTagDelayMix, cellOf(delRow, 4, 5, 84.f, 100.f), kPageRiser);
+    }
+
+    // ── TAIL page ──
+    {
+      const IRECT card = content.GetFromTop(340.f);
+      setRect(kCtrlTagCardTail, card, kPageTail);
+      setRect(kCtrlTagHitSectionLabel, card.GetFromTop(30.f), kPageTail);
+      const IRECT body = card.GetReducedFromTop(36.f);
+      setRect(kCtrlTagHitVolume, body.GetFromLeft(200.f).GetFromTop(150.f).GetCentredInside(130.f, 150.f), kPageTail);
+      setRect(kCtrlTagPostTail, body.GetFromLeft(200.f).GetReducedFromTop(170.f).GetFromTop(60.f).GetCentredInside(80.f, 60.f), kPageTail);
+      setRect(kCtrlTagHitPreview, body.GetReducedFromLeft(210.f).GetReducedFromRight(10.f).GetFromTop(290.f), kPageTail);
+    }
+
+    // ── NOISE page ──
+    {
+      const IRECT src = IRECT(content.L, content.T, content.R, content.T + 56.f);
+      setRect(kCtrlTagCardNoiseSource, src, kPageNoise);
+      setRect(kCtrlTagNoiseType, IRECT(src.L + 12.f, src.T + 10.f, src.L + 272.f, src.T + 46.f), kPageNoise);
+      setRect(kCtrlTagNoiseLoad, IRECT(src.L + 282.f, src.T + 10.f, src.L + 422.f, src.T + 46.f), kPageNoise);
+      setRect(kCtrlTagNoiseMode, IRECT(src.R - 252.f, src.T + 8.f, src.R - 12.f, src.T + 48.f), kPageNoise);
+
+      const float top = content.T + 64.f;
+      // Riser mode
+      const IRECT fil = IRECT(leftCol.L, top, leftCol.R, top + 250.f);
+      setRect(kCtrlTagCardNoiseFilter, fil, kPageNoise, 0);
+      setRect(kCtrlTagNoiseFilterLabel, fil.GetFromTop(30.f), kPageNoise, 0);
+      const IRECT filType = IRECT(fil.L + 12.f, fil.T + 34.f, fil.L + 12.f + (fil.W() - 24.f) * 0.58f, fil.T + 74.f);
+      setRect(kCtrlTagNoiseFilterType, filType, kPageNoise, 0);
+      setRect(kCtrlTagNoiseSlope, IRECT(filType.R + 8.f, fil.T + 34.f, fil.R - 12.f, fil.T + 74.f), kPageNoise, 0);
+      const IRECT filRow = inCard(fil, 6.f, 86.f, 6.f, 246.f);
+      setRect(kCtrlTagNoiseStart, cellOf(filRow, 0, 4, 100.f, 140.f), kPageNoise, 0);
+      setRect(kCtrlTagNoiseEnd, cellOf(filRow, 1, 4, 100.f, 140.f), kPageNoise, 0);
+      setRect(kCtrlTagNoiseRes, cellOf(filRow, 2, 4, 100.f, 140.f), kPageNoise, 0);
+      setRect(kCtrlTagNoiseDrive, cellOf(filRow, 3, 4, 100.f, 140.f), kPageNoise, 0);
+
+      const IRECT swp = IRECT(rightCol.L, top, rightCol.R, top + 250.f);
+      setRect(kCtrlTagCardNoiseSweep, swp, kPageNoise, 0);
+      setRect(kCtrlTagNoiseSweepLabel, swp.GetFromTop(30.f), kPageNoise, 0);
+      setRect(kCtrlTagNoiseCurve, inCard(swp, 12.f, 34.f, 12.f, 74.f), kPageNoise, 0);
+      setRect(kCtrlTagNoiseLength, inCard(swp, 12.f, 78.f, 12.f, 132.f), kPageNoise, 0);
+      const IRECT swpRow = inCard(swp, 6.f, 138.f, 6.f, 246.f);
+      setRect(kCtrlTagNoiseVolume, cellOf(swpRow, 0, 4, 90.f, 106.f), kPageNoise, 0);
+      setRect(kCtrlTagNoiseGrow, cellOf(swpRow, 1, 4, 90.f, 106.f), kPageNoise, 0);
+      setRect(kCtrlTagNoiseWobble, cellOf(swpRow, 2, 4, 90.f, 106.f), kPageNoise, 0);
+      setRect(kCtrlTagNoiseMotion, cellOf(swpRow, 3, 4, 90.f, 106.f), kPageNoise, 0);
+
+      const IRECT fx = IRECT(content.L, top + 258.f, content.R, top + 258.f + 78.f);
+      setRect(kCtrlTagCardNoiseFx, fx, kPageNoise, 0);
+      setRect(kCtrlTagNoiseFxLabel, fx.GetFromTop(30.f), kPageNoise, 0);
+      const float fxX = fx.MW() - 239.f;
+      setRect(kCtrlTagNoiseFxReverb, IRECT(fxX, fx.T + 38.f, fxX + 150.f, fx.T + 68.f), kPageNoise, 0);
+      setRect(kCtrlTagNoiseFxDelay, IRECT(fxX + 164.f, fx.T + 38.f, fxX + 314.f, fx.T + 68.f), kPageNoise, 0);
+      setRect(kCtrlTagNoiseFxFx, IRECT(fxX + 328.f, fx.T + 38.f, fxX + 478.f, fx.T + 68.f), kPageNoise, 0);
+
+      // Hit mode
+      const IRECT hit = IRECT(content.L, top, content.R, top + 330.f);
+      setRect(kCtrlTagCardNoiseHit, hit, kPageNoise, 1);
+      setRect(kCtrlTagNoiseHitLabel, hit.GetFromTop(30.f), kPageNoise, 1);
+      setRect(kCtrlTagHitSource, IRECT(hit.L + 12.f, hit.T + 36.f, hit.MW() - 8.f, hit.T + 90.f), kPageNoise, 1);
+      setRect(kCtrlTagNHitShape, IRECT(hit.MW() + 8.f, hit.T + 36.f, hit.R - 12.f, hit.T + 90.f), kPageNoise, 1);
+      setRect(kCtrlTagNHitDecay, IRECT(hit.L + 12.f, hit.T + 100.f, hit.MW() - 8.f, hit.T + 154.f), kPageNoise, 1);
+      const IRECT hitRow = inCard(hit, 12.f, 164.f, 12.f, 322.f);
+      setRect(kCtrlTagNHitAttack, cellOf(hitRow, 0, 3, 120.f, 150.f), kPageNoise, 1);
+      setRect(kCtrlTagNHitSub, cellOf(hitRow, 1, 3, 120.f, 150.f), kPageNoise, 1);
+      setRect(kCtrlTagNHitPitch, cellOf(hitRow, 2, 3, 120.f, 150.f), kPageNoise, 1);
+    }
+
+    // ── FX page ──
+    {
+      const IRECT ten = leftCol.GetFromTop(352.f);
+      setRect(kCtrlTagCardTension, ten, kPageFx);
+      setRect(kCtrlTagFxTensionLabel, ten.GetFromTop(30.f), kPageFx);
+      const auto tenRow = [&](int idx) {
+        const float top = ten.T + 38.f + static_cast<float>(idx) * 62.f;
+        return IRECT(ten.L + 12.f, top, ten.R - 12.f, top + 54.f);
       };
+      setRect(kCtrlTagTensionTarget, tenRow(0), kPageFx);
+      setRect(kCtrlTagLfoShape, tenRow(1), kPageFx);
+      setRect(kCtrlTagTensionRate, tenRow(2), kPageFx);
+      setRect(kCtrlTagLfoFilterType, tenRow(3), kPageFx);
+      setRect(kCtrlTagTensionDepth, tenRow(4), kPageFx);
 
-      ShapeLayout l;
-      l.tabs      = strip.GetFromLeft(240.f);
-      l.manualBpm = strip.GetFromRight(220.f);
-      l.preset    = strip.GetFromRight(220.f + 12.f + 290.f).GetFromLeft(290.f);
+      const IRECT gate = rightCol.GetFromTop(178.f);
+      setRect(kCtrlTagCardGate, gate, kPageFx);
+      setRect(kCtrlTagFxGateLabel, gate.GetFromTop(30.f), kPageFx);
+      setRect(kCtrlTagGateRegion, IRECT(gate.L + 12.f, gate.T + 38.f, gate.R - 12.f, gate.T + 92.f), kPageFx);
+      setRect(kCtrlTagGateRate, IRECT(gate.L + 12.f, gate.T + 100.f, gate.R - 12.f, gate.T + 154.f), kPageFx);
 
-      // RISER page, left column
-      l.rtLabel = leftCol.GetFromTop(20.f);
-      const IRECT rtRow = leftCol.GetReducedFromTop(26.f).GetFromTop(150.f);
-      for (int i = 0; i < 3; ++i)
-        l.rtKnob[i] = rtRow.GetGridCell(i, 1, 3).GetCentredInside(130.f, 150.f);
-      l.offLabel = leftCol.GetReducedFromTop(190.f).GetFromTop(18.f);
-      const IRECT offRow = leftCol.GetReducedFromTop(214.f).GetFromTop(120.f);
-      for (int i = 0; i < 4; ++i)
-        l.offKnob[i] = offRow.GetGridCell(i, 1, 4).GetCentredInside(96.f, 120.f);
-
-      // RISER page, right column (SHAPE): four rows of 54 px
-      l.label = rightCol.GetFromTop(18.f);
-      const auto row = [&](int idx) {
-        const float top = rightCol.T + 26.f + static_cast<float>(idx) * 62.f;
-        return IRECT(rightCol.L, top, rightCol.R, top + 54.f);
-      };
-      l.character     = slice(row(0), 0.00f, 0.62f);
-      l.loudness      = slice(row(0), 0.62f, 1.00f);
-      l.tensionTarget = slice(row(1), 0.00f, 0.38f);
-      l.tensionRate   = slice(row(1), 0.38f, 1.00f);
-      l.tensionDepth  = slice(row(2), 0.00f, 1.00f);
-      l.gateRegion    = slice(row(3), 0.00f, 0.55f);
-      l.gateStep      = slice(row(3), 0.55f, 1.00f);
-
-      // TAIL page
-      const IRECT tailLeft = content.GetFromLeft(200.f);
-      l.hitVol     = tailLeft.GetFromTop(150.f).GetCentredInside(130.f, 150.f);
-      l.postTail   = tailLeft.GetReducedFromTop(170.f).GetFromTop(60.f).GetCentredInside(80.f, 60.f);
-      l.hitLabel   = content.GetReducedFromLeft(220.f).GetFromTop(20.f);
-      l.hitPreview = content.GetReducedFromLeft(220.f).GetReducedFromTop(26.f).GetFromTop(280.f);
-      return l;
-    }();
+      const IRECT apply = IRECT(rightCol.L, rightCol.T + 186.f, rightCol.R, rightCol.T + 186.f + 84.f);
+      setRect(kCtrlTagCardFxApply, apply, kPageFx);
+      setRect(kCtrlTagFxApplyLabel, apply.GetFromTop(30.f), kPageFx);
+      const float applyX = apply.MW() - 157.f;
+      setRect(kCtrlTagFxApplyRiser, IRECT(applyX, apply.T + 40.f, applyX + 150.f, apply.T + 70.f), kPageFx);
+      setRect(kCtrlTagFxApplyNoise, IRECT(applyX + 164.f, apply.T + 40.f, applyX + 314.f, apply.T + 70.f), kPageFx);
+    }
 
     // ── Resize path — reposition existing controls ─────────────────────
     if (pGraphics->NControls()) {
       pGraphics->GetBackgroundControl()->SetTargetAndDrawRECTs(b);
-      pGraphics->GetControlWithTag(kCtrlTagHeaderPanel)->SetTargetAndDrawRECTs(headerRect);
-      pGraphics->GetControlWithTag(kCtrlTagWaveformPanel)->SetTargetAndDrawRECTs(waveformRect);
-      pGraphics->GetControlWithTag(kCtrlTagWaveformDisplay)->SetTargetAndDrawRECTs(waveformDisplayBounds(waveformRect));
-      const IRECT transportArea = waveformTransportBounds(waveformRect);
-      pGraphics->GetControlWithTag(kCtrlTagPreviewTransportBg)->SetTargetAndDrawRECTs(waveformTransportBackgroundBounds(transportArea));
-      pGraphics->GetControlWithTag(kCtrlTagPreviewPlay)->SetTargetAndDrawRECTs(transportButtonBounds(transportArea, 0));
-      pGraphics->GetControlWithTag(kCtrlTagPreviewStop)->SetTargetAndDrawRECTs(transportButtonBounds(transportArea, 1));
-      pGraphics->GetControlWithTag(kCtrlTagRiserPanel)->SetTargetAndDrawRECTs(riserRect);
-      pGraphics->GetControlWithTag(kCtrlTagHitPanel)->SetTargetAndDrawRECTs(hitRect);
-      pGraphics->GetControlWithTag(kCtrlTagFooterPanel)->SetTargetAndDrawRECTs(footerRect);
-
-      // Reposition header contents
-      const IRECT titleBounds = headerRect.GetPadded(-8.f).GetFromLeft(300.f).GetFromTop(headerH * 0.65f);
-      pGraphics->GetControlWithTag(kCtrlTagTitle)->SetTargetAndDrawRECTs(titleBounds);
-      pGraphics->GetControlWithTag(kCtrlTagLoadButton)->SetTargetAndDrawRECTs(loadButtonBounds(headerRect));
-      pGraphics->GetControlWithTag(kCtrlTagExportButton)->SetTargetAndDrawRECTs(exportButtonBounds(headerRect));
-      pGraphics->GetControlWithTag(kCtrlTagExportStatus)->SetTargetAndDrawRECTs(exportStatusBounds(headerRect));
-      const IRECT sampleBounds = headerRect.GetPadded(-8.f).GetFromRight(300.f).GetFromTop(headerH * 0.6f);
-      pGraphics->GetControlWithTag(kCtrlTagSampleName)->SetTargetAndDrawRECTs(sampleBounds);
-      const IRECT bpmBounds = headerRect.GetPadded(-8.f).GetFromRight(300.f).GetFromBottom(headerH * 0.4f);
-      pGraphics->GetControlWithTag(kCtrlTagBPMDisplay)->SetTargetAndDrawRECTs(bpmBounds);
-      // Footer is empty (master volume, version label and MIDI dot removed)
-      // Page tabs, preset and manual BPM (top strip)
-      pGraphics->GetControlWithTag(kCtrlTagPageTabs)->SetTargetAndDrawRECTs(shapeLayout.tabs);
-      pGraphics->GetControlWithTag(kCtrlTagPreset)->SetTargetAndDrawRECTs(shapeLayout.preset);
-      pGraphics->GetControlWithTag(kCtrlTagManualBpm)->SetTargetAndDrawRECTs(shapeLayout.manualBpm);
-      // RISER page
-      pGraphics->GetControlWithTag(kCtrlTagRiserSectionLabel)->SetTargetAndDrawRECTs(shapeLayout.rtLabel);
-      pGraphics->GetControlWithTag(kCtrlTagStutterRate)->SetTargetAndDrawRECTs(shapeLayout.rtKnob[0]);
-      pGraphics->GetControlWithTag(kCtrlTagStutterDepth)->SetTargetAndDrawRECTs(shapeLayout.rtKnob[1]);
-      pGraphics->GetControlWithTag(kCtrlTagRiserVolume)->SetTargetAndDrawRECTs(shapeLayout.rtKnob[2]);
-      pGraphics->GetControlWithTag(kCtrlTagOfflineSectionLabel)->SetTargetAndDrawRECTs(shapeLayout.offLabel);
-      pGraphics->GetControlWithTag(kCtrlTagLush)->SetTargetAndDrawRECTs(shapeLayout.offKnob[0]);
-      pGraphics->GetControlWithTag(kCtrlTagRiserLength)->SetTargetAndDrawRECTs(shapeLayout.offKnob[1]);
-      pGraphics->GetControlWithTag(kCtrlTagFadeIn)->SetTargetAndDrawRECTs(shapeLayout.offKnob[2]);
-      pGraphics->GetControlWithTag(kCtrlTagRiserRelease)->SetTargetAndDrawRECTs(shapeLayout.offKnob[3]);
-      pGraphics->GetControlWithTag(kCtrlTagShapeSectionLabel)->SetTargetAndDrawRECTs(shapeLayout.label);
-      pGraphics->GetControlWithTag(kCtrlTagCharacter)->SetTargetAndDrawRECTs(shapeLayout.character);
-      pGraphics->GetControlWithTag(kCtrlTagLoudness)->SetTargetAndDrawRECTs(shapeLayout.loudness);
-      pGraphics->GetControlWithTag(kCtrlTagTensionTarget)->SetTargetAndDrawRECTs(shapeLayout.tensionTarget);
-      pGraphics->GetControlWithTag(kCtrlTagTensionRate)->SetTargetAndDrawRECTs(shapeLayout.tensionRate);
-      pGraphics->GetControlWithTag(kCtrlTagTensionDepth)->SetTargetAndDrawRECTs(shapeLayout.tensionDepth);
-      pGraphics->GetControlWithTag(kCtrlTagGateRegion)->SetTargetAndDrawRECTs(shapeLayout.gateRegion);
-      pGraphics->GetControlWithTag(kCtrlTagGateRate)->SetTargetAndDrawRECTs(shapeLayout.gateStep);
-      // TAIL page
-      pGraphics->GetControlWithTag(kCtrlTagHitSectionLabel)->SetTargetAndDrawRECTs(shapeLayout.hitLabel);
-      pGraphics->GetControlWithTag(kCtrlTagHitVolume)->SetTargetAndDrawRECTs(shapeLayout.hitVol);
-      pGraphics->GetControlWithTag(kCtrlTagPostTail)->SetTargetAndDrawRECTs(shapeLayout.postTail);
-      pGraphics->GetControlWithTag(kCtrlTagHitPreview)->SetTargetAndDrawRECTs(shapeLayout.hitPreview);
-      pGraphics->GetControlWithTag(kCtrlTagDropOverlay)->SetTargetAndDrawRECTs(b);
+      for (int tag = 0; tag < kNumCtrlTags; ++tag)
+      {
+        if (!hasRect[static_cast<size_t>(tag)])
+          continue;
+        if (auto* pCtrl = pGraphics->GetControlWithTag(tag))
+          pCtrl->SetTargetAndDrawRECTs(R[static_cast<size_t>(tag)]);
+      }
       return;
     }
 
-    // ── First-time setup ───────────────────────────────────────────────
+    // ── First-time setup ───────────────────────────────────────────────────
     pGraphics->SetLayoutOnResize(true);
-    pGraphics->EnableTooltips(true);
-    // Arrow Up/Down step the parameter of the control under the mouse (Shift/Ctrl = fine).
     pGraphics->EnableMouseOver(true);
-    pGraphics->SetKeyHandlerFunc([pGraphics](const IKeyPress& key, bool isUp) {
-      if (isUp || (key.VK != kVK_UP && key.VK != kVK_DOWN))
-        return false;
-
-      const int hoveredIdx = pGraphics->GetMouseOver();
-      IControl* hovered = hoveredIdx >= 0 ? pGraphics->GetControl(hoveredIdx) : nullptr;
-      if (!hovered)
-        return false;
-
-      // Containers (number box, menu) hover a child without a parameter: use the control
-      // that owns the parameter and contains the child.
-      IControl* target = hovered->GetParamIdx() >= 0 ? hovered : nullptr;
-      for (int i = 0; !target && i < pGraphics->NControls(); ++i)
-      {
-        IControl* candidate = pGraphics->GetControl(i);
-        if (candidate && candidate->GetParamIdx() >= 0 &&
-            candidate->GetRECT().Contains(hovered->GetRECT().MW(), hovered->GetRECT().MH()))
-          target = candidate;
-      }
-
-      return StepControlParam(target, key.VK == kVK_UP ? 1 : -1, key.S || key.C);
-    });
-    pGraphics->AttachCornerResizer(EUIResizerMode::Size, true);
+    pGraphics->EnableTooltips(true);
     pGraphics->LoadFont("Roboto-Regular", ROBOTO_FN);
-    pGraphics->LoadFont("Roboto-Bold", ROBOTO_BOLD_FN);
+    pGraphics->LoadFont("Roboto-Bold", ROBOTO_FN);
+    pGraphics->AttachCornerResizer(EUIResizerMode::Size, true);
+    pGraphics->AttachBackground(nullptr);
+    pGraphics->AttachControl(new DropBackgroundControl(b), kCtrlTagDropOverlay);
 
-    // Reset waveform tracking so OnIdle re-feeds data to the new controls
-    mWaveformLastRiser.reset();
-    mWaveformLastCommittedHit.reset();
-    mWaveformLastSourceHit.reset();
-    mWaveformLastCommittedTrimStart = -1;
-    mWaveformLastCommittedTrimEnd = -1;
+    const auto rect = [&](int tag) { return R[static_cast<size_t>(tag)]; };
 
-    // Main background
-    pGraphics->AttachPanelBackground(kColorDark);
-
-    // Drop background — attached immediately after the panel background (bottom of Z-order).
-    // iPlug2 hit-tests front-to-back, so all controls above this receive clicks first.
-    // Drops that land anywhere on the window reach this control via OnDrop.
-    pGraphics->AttachControl(new DropBackgroundControl(b, this), kCtrlTagDropOverlay);
-
-    // Helper: draw a filled rounded rect panel
-    auto MakeRoundedPanel = [](const IRECT& bounds, const IColor& color, float radius) {
-      return new ILambdaControl(bounds, [color, radius](ILambdaControl* pCaller, IGraphics& g, IRECT& r) {
-        g.FillRoundRect(color, r, radius);
+    auto MakeCard = [](const IRECT& bounds) {
+      return new ILambdaControl(bounds, [](ILambdaControl* pCaller, IGraphics& g, IRECT& r) {
+        g.FillRoundRect(kColorCard, r, 8.f);
+        g.DrawRoundRect(IColor(255, 0xC4, 0xCB, 0xD8), r, 8.f, nullptr, 1.f);
       }, DEFAULT_ANIMATION_DURATION, false, false);
     };
+    auto MakeCardTitle = [](const IRECT& bounds, const char* text) {
+      return new ITextControl(bounds, text,
+        IText(14, kColorTextPrimary, "Roboto-Bold", EAlign::Center, EVAlign::Middle));
+    };
+    auto SetTip = [pGraphics](int tag, const char* text) {
+      if (auto* pCtrl = pGraphics->GetControlWithTag(tag))
+        pCtrl->SetTooltip(text);
+    };
+    const auto labelsOf = [](const char* const* arr, int n) {
+      return std::vector<const char*>(arr, arr + n);
+    };
+    auto AddCard = [&](int cardTag, int titleTag, const char* title) {
+      pGraphics->AttachControl(MakeCard(rect(cardTag)), cardTag);
+      if (titleTag >= 0)
+        pGraphics->AttachControl(MakeCardTitle(rect(titleTag), title), titleTag);
+    };
 
-    // Zone panels — rounded rects for waveform, riser, hit panels
+    // Zone panels — header (navy), light waveform panel, main panel, light footer
     pGraphics->AttachControl(new IPanelControl(headerRect, kColorHeaderBg), kCtrlTagHeaderPanel);
     pGraphics->AttachControl(MakeRoundedPanel(waveformRect, kColorWaveformBg, 6.f), kCtrlTagWaveformPanel);
-    pGraphics->AttachControl(new rvrse::WaveformControl(waveformDisplayBounds(waveformRect)), kCtrlTagWaveformDisplay);
-    const IRECT transportArea = waveformTransportBounds(waveformRect);
-    pGraphics->AttachControl(new ILambdaControl(
-      waveformTransportBackgroundBounds(transportArea),
-      [](ILambdaControl* pCaller, IGraphics& g, IRECT& r) {
-        g.FillRoundRect(kColorDark.WithOpacity(0.82f), r, 7.f);
-        g.DrawRoundRect(kColorSeparator.WithOpacity(0.9f), r, 7.f, nullptr, 1.f);
-      }, DEFAULT_ANIMATION_DURATION, false, false), kCtrlTagPreviewTransportBg);
-    pGraphics->GetControlWithTag(kCtrlTagPreviewTransportBg)->SetIgnoreMouse(true);
-    pGraphics->AttachControl(new IconButtonControl(
-      transportButtonBounds(transportArea, 0), IconButtonControl::EIcon::Play, kColorGold,
-      [this](IControl* pCaller) {
-        mPreviewCommandQueue.Push({PreviewCommand::EType::Play, rvrse::PREVIEW_TRIGGER_NOTE, rvrse::PREVIEW_TRIGGER_VELOCITY});
-        DefaultClickActionFunc(pCaller);
-      }), kCtrlTagPreviewPlay);
-    pGraphics->AttachControl(new IconButtonControl(
-      transportButtonBounds(transportArea, 1), IconButtonControl::EIcon::Stop, kColorBlue,
-      [this](IControl* pCaller) {
-        mPreviewCommandQueue.Push({PreviewCommand::EType::Stop, rvrse::PREVIEW_TRIGGER_NOTE, 0});
-        DefaultClickActionFunc(pCaller);
-      }), kCtrlTagPreviewStop);
-    pGraphics->GetControlWithTag(kCtrlTagPreviewPlay)->SetDisabled(true);
-    pGraphics->GetControlWithTag(kCtrlTagPreviewStop)->SetDisabled(true);
+    pGraphics->AttachControl(new rvrse::WaveformControl(rect(kCtrlTagWaveformDisplay)), kCtrlTagWaveformDisplay);
 
     // Wire drag-and-drop into the waveform display — most intuitive drop target.
     if (auto* pWave = static_cast<rvrse::WaveformControl*>(pGraphics->GetControlWithTag(kCtrlTagWaveformDisplay)))
@@ -1024,85 +1442,51 @@ RVRSE::RVRSE(const InstanceInfo& info)
     }
     pGraphics->AttachControl(MakeRoundedPanel(riserRect, kColorDarkGrey, 6.f), kCtrlTagRiserPanel);
     pGraphics->AttachControl(MakeRoundedPanel(hitRect, kColorDarkGrey, 6.f), kCtrlTagHitPanel);
-    pGraphics->AttachControl(new IPanelControl(footerRect, kColorHeaderBg), kCtrlTagFooterPanel);
+    pGraphics->AttachControl(new IPanelControl(footerRect, kColorDark), kCtrlTagFooterPanel);
+    pGraphics->AttachControl(new FooterLogoControl(rect(kCtrlTagLogo)), kCtrlTagLogo);
 
-    // ── Header contents ────────────────────────────────────────────────
-    // Title: top-left, bold gold
-    const IRECT titleBounds = headerRect.GetPadded(-8.f).GetFromLeft(300.f).GetFromTop(headerH * 0.65f);
-    pGraphics->AttachControl(new ITextControl(titleBounds, "",
-      IText(44, kColorGold, "Roboto-Bold", EAlign::Near, EVAlign::Middle)), kCtrlTagTitle);
+    // Card blocks (titles are text controls on top of the cards)
+    AddCard(kCtrlTagCardRiser, kCtrlTagRiserSectionLabel, "RISER");
+    AddCard(kCtrlTagCardSound, kCtrlTagOfflineSectionLabel, "RISER SOUND");
+    AddCard(kCtrlTagCardReverb, kCtrlTagShapeSectionLabel, "REVERB");
+    AddCard(kCtrlTagCardDelay, kCtrlTagDelayLabel, "DELAY");
+    AddCard(kCtrlTagCardTail, kCtrlTagHitSectionLabel, "TAIL");
+    AddCard(kCtrlTagCardNoiseSource, -1, "");
+    AddCard(kCtrlTagCardNoiseFilter, kCtrlTagNoiseFilterLabel, "FILTER");
+    AddCard(kCtrlTagCardNoiseSweep, kCtrlTagNoiseSweepLabel, "SWEEP");
+    AddCard(kCtrlTagCardNoiseFx, kCtrlTagNoiseFxLabel, "EFFECTS");
+    AddCard(kCtrlTagCardNoiseHit, kCtrlTagNoiseHitLabel, "NOISE HIT");
+    AddCard(kCtrlTagCardTension, kCtrlTagFxTensionLabel, "TENSION LFO");
+    AddCard(kCtrlTagCardGate, kCtrlTagFxGateLabel, "GATE");
+    AddCard(kCtrlTagCardFxApply, kCtrlTagFxApplyLabel, "APPLY TO");
 
-    // Header action cluster: centered Load + Export controls
-    const IRECT loadBtnBounds = loadButtonBounds(headerRect);
-    const IVStyle loadBtnStyle = DEFAULT_STYLE
+    // ── Styles ──────────────────────────────────────────────────────────────
+    const IVStyle toggleStyle = DEFAULT_STYLE
       .WithColor(kFG, kColorDarkGrey)
       .WithColor(kBG, IColor(0, 0, 0, 0))
-      .WithColor(kPR, kColorDarkGrey)
-      .WithColor(kFR, kColorGold)
-      .WithColor(kHL, kColorGold.WithOpacity(0.1f))
+      .WithColor(kFR, kColorSteel)
+      .WithColor(kHL, kColorSteel.WithOpacity(0.2f))
+      .WithColor(kX1, kColorGold)
       .WithDrawFrame(true)
-      .WithFrameThickness(1.5f)
+      .WithFrameThickness(1.f)
       .WithDrawShadows(false)
-      .WithEmboss(false)
+      .WithEmboss(true)
       .WithRoundness(0.3f)
-      .WithShowValue(false)
-      .WithLabelText(IText(15, kColorGold, "Roboto-Regular", EAlign::Center, EVAlign::Middle));
+      .WithShowLabel(true)
+      .WithWidgetFrac(0.55f)
+      .WithLabelText(IText(11, kColorTextPrimary, "Roboto-Regular", EAlign::Center, EVAlign::Bottom))
+      .WithValueText(IText(12, kColorTextPrimary, "Roboto-Regular", EAlign::Center, EVAlign::Middle));
+    // Selectors without a caption: the options fill the whole control
+    const IVStyle plainTabStyle = toggleStyle.WithShowLabel(false).WithWidgetFrac(1.f);
+    const IVStyle presetStyle = plainTabStyle.WithShowValue(true);
 
-    pGraphics->AttachControl(new IVButtonControl(loadBtnBounds, [this](IControl* pCaller) {
-      WDL_String fileName;
-      WDL_String path;
-      pCaller->GetUI()->PromptForFile(fileName, path, EFileAction::Open,
-        rvrse::kSupportedAudioExts,
-        [this](const WDL_String& fileName, const WDL_String& path) {
-          if (fileName.GetLength() > 0)
-          {
-            std::filesystem::path selectedPath(fileName.Get());
-
-            if (!selectedPath.is_absolute() && path.GetLength() > 0)
-              selectedPath = std::filesystem::path(path.Get()) / selectedPath;
-
-            const std::string normalizedPath = selectedPath.lexically_normal().string();
-            RequestSampleLoadFromUI(normalizedPath.c_str());
-          }
-        });
-    }, "LOAD SAMPLE", loadBtnStyle), kCtrlTagLoadButton);
-
-    pGraphics->AttachControl(new IconButtonControl(
-      exportButtonBounds(headerRect), IconButtonControl::EIcon::Export, kColorBlue,
-      [this](IControl* pCaller) {
-        StartExportFromUI();
-        DefaultClickActionFunc(pCaller);
-      }), kCtrlTagExportButton);
-    pGraphics->GetControlWithTag(kCtrlTagExportButton)->SetDisabled(true);
-
-    pGraphics->AttachControl(new ITextControl(exportStatusBounds(headerRect), "",
-      IText(14, kColorOnDark, "Roboto-Regular", EAlign::Center, EVAlign::Middle)), kCtrlTagExportStatus);
-
-    // Sample name: top-right area
-    const IRECT sampleBounds = headerRect.GetPadded(-8.f).GetFromRight(300.f).GetFromTop(headerH * 0.6f);
-    pGraphics->AttachControl(new ITextControl(sampleBounds, "No sample loaded",
-      IText(15, kColorOnDark, "Roboto-Regular", EAlign::Far, EVAlign::Middle)), kCtrlTagSampleName);
-
-    // BPM display: bottom-right area — updated from ProcessBlock when host tempo changes
-    const IRECT bpmBounds = headerRect.GetPadded(-8.f).GetFromRight(300.f).GetFromBottom(headerH * 0.4f);
-    pGraphics->AttachControl(new ITextControl(bpmBounds, "BPM: —",
-      IText(14, kColorOnDarkMuted, "Roboto-Regular", EAlign::Far, EVAlign::Middle)), kCtrlTagBPMDisplay);
-
-    // ── Footer contents ─────────────────────────────────────────────────
-
-    // ── Riser panel contents ────────────────────────────────────────────
-    // Section label at top of riser panel
-    pGraphics->AttachControl(new ITextControl(shapeLayout.rtLabel, "RISER — REAL-TIME",
-      IText(17, kColorGold, "Roboto-Bold", EAlign::Near, EVAlign::Middle)), kCtrlTagRiserSectionLabel);
-
-    // Knob style: solid gold body for real-time knobs
-    const IColor kKnobBodyGold {255, 0x7A, 0x68, 0x28}; // rich warm gold
+    const IColor kKnobBodyGold {255, 0x7A, 0x68, 0x28};
     const IVStyle knobStyle = DEFAULT_STYLE
       .WithColor(kFG, kKnobBodyGold)
       .WithColor(kBG, IColor(0, 0, 0, 0))
-      .WithColor(kFR, IColor(255, 0x4A, 0x3A, 0x10)) // dark brown outline — visible against bright gold
-      .WithColor(kX1, kColorGold)          // arc fill
-      .WithColor(kHL, kColorGold)           // bright gold body on press
+      .WithColor(kFR, IColor(255, 0x4A, 0x3A, 0x10))
+      .WithColor(kX1, kColorGold)
+      .WithColor(kHL, kColorGold)
       .WithColor(kPR, kColorGold)
       .WithDrawFrame(true)
       .WithFrameThickness(1.f)
@@ -1114,137 +1498,143 @@ RVRSE::RVRSE(const InstanceInfo& info)
       .WithWidgetFrac(0.8f)
       .WithLabelText(IText(14, kColorTextSecondary, "Roboto-Bold", EAlign::Center, EVAlign::Bottom))
       .WithValueText(IText(14, kColorTextSecondary, "Roboto-Regular", EAlign::Center, EVAlign::Top));
+    const IVStyle smallKnobStyle = knobStyle
+      .WithWidgetFrac(0.74f)
+      .WithLabelText(IText(11, kColorTextSecondary, "Roboto-Bold", EAlign::Center, EVAlign::Bottom))
+      .WithValueText(IText(11, kColorTextSecondary, "Roboto-Regular", EAlign::Center, EVAlign::Top));
 
-    pGraphics->AttachControl(new SilverKnobControl(shapeLayout.rtKnob[0], kParamStutterRate,
-      "RATE", knobStyle, true), kCtrlTagStutterRate);
-    pGraphics->AttachControl(new SilverKnobControl(shapeLayout.rtKnob[1], kParamStutterDepth,
-      "DEPTH", knobStyle, true), kCtrlTagStutterDepth);
-    pGraphics->AttachControl(new SilverKnobControl(shapeLayout.rtKnob[2], kParamRiserVolume,
-      "VOLUME", knobStyle, true), kCtrlTagRiserVolume);
+    // Small helpers to create the common control kinds
+    const auto addKnob = [&](int tag, int param, const char* label, const IVStyle& style, const char* tip) {
+      pGraphics->AttachControl(new SilverKnobControl(rect(tag), param, label, style, true), tag);
+      SetTip(tag, tip);
+    };
+    const auto addTabs = [&](int tag, int param, std::vector<const char*> options, const char* label,
+                             const IVStyle& style, const char* tip) {
+      pGraphics->AttachControl(new WheelTabControl(rect(tag), param, std::move(options), label, style,
+        EVShape::Rectangle, EDirection::Horizontal), tag);
+      SetTip(tag, tip);
+    };
+    const auto addToggle = [&](int tag, int param, const char* label, const char* tip,
+                               std::function<void()> onChange = nullptr) {
+      pGraphics->AttachControl(new ToggleButtonControl(rect(tag), param, label, tip, std::move(onChange)), tag);
+    };
 
-    // ── Riser panel: offline section ────────────────────────────────────
-    // Offline section label
-    pGraphics->AttachControl(new ITextControl(shapeLayout.offLabel, "OFFLINE",
-      IText(17, kColorSteel, "Roboto-Bold", EAlign::Near, EVAlign::Middle)), kCtrlTagOfflineSectionLabel);
+    // ── Header contents ────────────────────────────────────────────────────────
+    pGraphics->AttachControl(new ITextControl(rect(kCtrlTagTitle), "",
+      IText(12, kColorGold, "Roboto-Bold", EAlign::Near, EVAlign::Middle)), kCtrlTagTitle);
 
-    // Steel knob style for offline params (smaller widget)
-    const IColor kKnobBodyWhite {255, 0x6A, 0x70, 0x78}; // cool white-grey tint
-    const IVStyle offlineKnobStyle = knobStyle
-      .WithColor(kFG, kKnobBodyWhite)
-      .WithColor(kFR, IColor(255, 0x80, 0x88, 0x90)) // light silver ring
-      .WithColor(kX1, kColorSteel)
-      .WithColor(kHL, kColorWhite)          // white on press
-      .WithColor(kPR, kColorWhite)
-      .WithWidgetFrac(0.8f);
+    pGraphics->AttachControl(new WheelMenuControl(rect(kCtrlTagPreset), kParamPreset,
+      "PRESET", presetStyle), kCtrlTagPreset);
+    SetTip(kCtrlTagPreset, "Presets: click to choose, mouse wheel or Up/Down arrows to step");
 
-    pGraphics->AttachControl(new SilverKnobControl(shapeLayout.offKnob[0], kParamLush,
-      "LUSH", offlineKnobStyle, true), kCtrlTagLush);
-    pGraphics->AttachControl(new SilverKnobControl(shapeLayout.offKnob[1], kParamRiserLength,
-      "LENGTH", offlineKnobStyle, true), kCtrlTagRiserLength);
-    pGraphics->AttachControl(new SilverKnobControl(shapeLayout.offKnob[2], kParamFadeIn,
-      "FADE IN", offlineKnobStyle, true), kCtrlTagFadeIn);
+    pGraphics->AttachControl(new IconButtonControl(
+      rect(kCtrlTagPreviewPlay), IconButtonControl::EIcon::Play, kColorGold,
+      [this](IControl* pCaller) {
+        mPreviewCommandQueue.Push({PreviewCommand::EType::Play, rvrse::PREVIEW_TRIGGER_NOTE, rvrse::PREVIEW_TRIGGER_VELOCITY});
+        DefaultClickActionFunc(pCaller);
+      }), kCtrlTagPreviewPlay);
+    pGraphics->GetControlWithTag(kCtrlTagPreviewPlay)->SetDisabled(true);
+    SetTip(kCtrlTagPreviewPlay, "Play the riser and the hit (Space)");
+
+    pGraphics->AttachControl(new IconButtonControl(
+      rect(kCtrlTagLoadButton), IconButtonControl::EIcon::Load, kColorGold,
+      [this](IControl* pCaller) {
+        WDL_String fileName;
+        WDL_String path;
+        pCaller->GetUI()->PromptForFile(fileName, path, EFileAction::Open,
+          rvrse::kSupportedAudioExts,
+          [this](const WDL_String& fileName, const WDL_String& path) {
+            if (fileName.GetLength() > 0)
+            {
+              std::filesystem::path selectedPath(fileName.Get());
+
+              if (!selectedPath.is_absolute() && path.GetLength() > 0)
+                selectedPath = std::filesystem::path(path.Get()) / selectedPath;
+
+              const std::string normalizedPath = selectedPath.lexically_normal().string();
+              RequestSampleLoadFromUI(normalizedPath.c_str());
+            }
+          });
+        DefaultClickActionFunc(pCaller);
+      }), kCtrlTagLoadButton);
+    SetTip(kCtrlTagLoadButton, "Load sample (or drop a file on the window)");
+
+    // Stop button is not used any more: kept hidden so the playback-state code stays unchanged.
+    pGraphics->AttachControl(new IconButtonControl(
+      rect(kCtrlTagPreviewStop), IconButtonControl::EIcon::Stop, kColorBlue,
+      [this](IControl* pCaller) {
+        mPreviewCommandQueue.Push({PreviewCommand::EType::Stop, rvrse::PREVIEW_TRIGGER_NOTE, 0});
+        DefaultClickActionFunc(pCaller);
+      }), kCtrlTagPreviewStop);
+    pGraphics->GetControlWithTag(kCtrlTagPreviewStop)->SetDisabled(true);
+    pGraphics->AttachControl(new ILambdaControl(rect(kCtrlTagPreviewTransportBg),
+      [](ILambdaControl*, IGraphics&, IRECT&) {}, DEFAULT_ANIMATION_DURATION, false, false),
+      kCtrlTagPreviewTransportBg);
+
+    pGraphics->AttachControl(new ITextControl(rect(kCtrlTagSampleName), "No sample loaded",
+      IText(14, kColorOnDark, "Roboto-Regular", EAlign::Near, EVAlign::Middle)), kCtrlTagSampleName);
+    pGraphics->AttachControl(new ITextControl(rect(kCtrlTagBPMDisplay), "BPM: —",
+      IText(12, kColorOnDarkMuted, "Roboto-Regular", EAlign::Near, EVAlign::Middle)), kCtrlTagBPMDisplay);
+    pGraphics->AttachControl(new ITextControl(rect(kCtrlTagExportStatus), "",
+      IText(13, kColorOnDark, "Roboto-Regular", EAlign::Center, EVAlign::Middle)), kCtrlTagExportStatus);
+
+    pGraphics->AttachControl(new IVNumberBoxControl(rect(kCtrlTagManualBpm), kParamManualBpm,
+      nullptr, "", plainTabStyle, false, 0., 0., rvrse::kManualBpmMax, "%0.0f"),
+      kCtrlTagManualBpm);
+    SetTip(kCtrlTagManualBpm, "Speed in BPM (drag, wheel or double-click to type). 0 = follow the DAW");
+    pGraphics->AttachControl(new BpmSyncControl(rect(kCtrlTagBpmSync), kParamManualBpm), kCtrlTagBpmSync);
+
+    pGraphics->AttachControl(new IconButtonControl(
+      rect(kCtrlTagExportButton), IconButtonControl::EIcon::Export, kColorBlue,
+      [this](IControl* pCaller) {
+        StartExportFromUI();
+        DefaultClickActionFunc(pCaller);
+      }), kCtrlTagExportButton);
+    pGraphics->GetControlWithTag(kCtrlTagExportButton)->SetDisabled(true);
+    SetTip(kCtrlTagExportButton, "Export the riser + hit as a WAV file");
+
+    // ── RISER page ───────────────────────────────────────────────────────────────
+    addKnob(kCtrlTagStutterRate, kParamStutterRate, "RATE", knobStyle, "Stutter speed of the riser in Hz (0 = no stutter)");
+    addKnob(kCtrlTagStutterDepth, kParamStutterDepth, "DEPTH", knobStyle, "Stutter depth: how deep the gaps are");
+    addKnob(kCtrlTagRiserVolume, kParamRiserVolume, "VOLUME", knobStyle, "Riser volume in dB");
+    addToggle(kCtrlTagAutoGain, kParamLoudness, "AUTO GAIN",
+      "Auto gain: when ON the riser is normalised to a fixed peak level, so every sample and preset "
+      "sounds equally loud. OFF keeps the raw level.");
+
+    addKnob(kCtrlTagLush, kParamLush, "LUSH", knobStyle, "Amount of reverb that builds the riser");
+    addKnob(kCtrlTagRiserLength, kParamRiserLength, "LENGTH", knobStyle, "Riser length in beats or bars (follows the DAW tempo)");
+    addKnob(kCtrlTagFadeIn, kParamFadeIn, "FADE IN", knobStyle, "How slowly the riser fades in");
     pGraphics->AttachControl(new ReleaseKnobControl(
-      shapeLayout.offKnob[3], kParamRiserReleaseMs, offlineKnobStyle,
+      rect(kCtrlTagRiserRelease), kParamRiserReleaseMs, knobStyle,
       [this](double releaseMs) { CommitRiserRelease(releaseMs); }
     ), kCtrlTagRiserRelease);
+    SetTip(kCtrlTagRiserRelease, "How long (ms) the riser keeps sounding after the beat");
 
-    // Style for the SHAPE tab switches
-    const IVStyle toggleStyle = DEFAULT_STYLE
-      .WithColor(kFG, kColorDarkGrey)
-      .WithColor(kBG, IColor(0, 0, 0, 0))
-      .WithColor(kFR, kColorSteel)
-      .WithColor(kHL, kColorSteel.WithOpacity(0.2f))
-      .WithColor(kX1, kColorSteel)
-      .WithDrawFrame(true)
-      .WithFrameThickness(1.f)
-      .WithDrawShadows(false)
-      .WithEmboss(false)
-      .WithRoundness(0.3f)
-      .WithShowLabel(true)
-      .WithWidgetFrac(0.55f)
-      .WithLabelText(IText(11, kColorTextPrimary, "Roboto-Regular", EAlign::Center, EVAlign::Bottom))
-      .WithValueText(IText(10, kColorTextPrimary, "Roboto-Regular", EAlign::Center, EVAlign::Middle));
+    addTabs(kCtrlTagCharacter, kParamReverbCharacter, {"MATRIX", "ROOM", "HALL", "PLATE"}, "", plainTabStyle,
+      "Reverb character: MATRIX = dense and bright, ROOM = short and tight, HALL = long and wide, "
+      "PLATE = smooth and metallic");
+    addKnob(kCtrlTagRevDecay, kParamRevDecay, "DECAY", smallKnobStyle, "Length of the reverb tail");
+    addKnob(kCtrlTagRevPreDelay, kParamRevPreDelay, "PRE-DELAY", smallKnobStyle, "Gap before the reverb starts (ms)");
+    addKnob(kCtrlTagRevLowCut, kParamRevLowCut, "LOW CUT", smallKnobStyle, "Removes low frequencies from the reverb");
+    addKnob(kCtrlTagRevHighCut, kParamRevHighCut, "HIGH CUT", smallKnobStyle, "Removes high frequencies from the reverb");
+    addKnob(kCtrlTagRevMix, kParamRevMix, "MIX", smallKnobStyle, "Balance between the dry sample and the reverb");
 
-    // Stretch quality is not exposed: High (the default) is always used from the UI.
+    addTabs(kCtrlTagDelayType, kParamDelayType, labelsOf(rvrse::kDelayTypeLabels, rvrse::kNumDelayTypes), "", plainTabStyle,
+      "Delay type: MONO = same on both sides, STEREO = left and right differ, PING-PONG = bounces left to right");
+    addToggle(kCtrlTagDelaySync, kParamDelaySync, "SYNC",
+      "ON: delay time follows the tempo (note values, triplets T, dotted D). OFF: time in milliseconds.",
+      [this, pGraphics]() { ApplyUiVisibility(pGraphics); });
+    addKnob(kCtrlTagDelayNote, kParamDelayNote, "TIME", smallKnobStyle, "Delay time as a note value (1/4, 1/8T, 1/16D ...)");
+    addKnob(kCtrlTagDelayMs, kParamDelayMs, "TIME", smallKnobStyle, "Delay time in milliseconds");
+    addKnob(kCtrlTagDelayFeedback, kParamDelayFeedback, "FEEDBACK", smallKnobStyle, "How many repeats the delay makes");
+    addKnob(kCtrlTagDelayLowCut, kParamDelayLowCut, "LOW CUT", smallKnobStyle, "Removes low frequencies from the repeats");
+    addKnob(kCtrlTagDelayHighCut, kParamDelayHighCut, "HIGH CUT", smallKnobStyle, "Removes high frequencies from the repeats");
+    addKnob(kCtrlTagDelayMix, kParamDelayMix, "MIX", smallKnobStyle, "Delay level (0 = delay off)");
 
-    // Larger, orange-accent style for the RISER | TAIL page tabs
-    const IVStyle pageTabStyle = toggleStyle
-      .WithColor(kX1, kColorGold)
-      .WithColor(kFR, kColorGold)
-      .WithShowLabel(false)
-      .WithWidgetFrac(1.f)
-      .WithValueText(IText(15, kColorTextPrimary, "Roboto-Bold", EAlign::Center, EVAlign::Middle));
-
-    // ── Riser panel: SHAPE section (preset, character, tension LFO, gate) ──
-    pGraphics->AttachControl(new ITextControl(shapeLayout.label, "SHAPE",
-      IText(17, kColorSteel, "Roboto-Bold", EAlign::Near, EVAlign::Middle)), kCtrlTagShapeSectionLabel);
-
-    // Preset selector: popup list of the factory presets (changes parameters only).
-    const IVStyle presetStyle = toggleStyle
-      .WithShowValue(true)
-      .WithWidgetFrac(0.7f);
-    pGraphics->AttachControl(new WheelMenuControl(shapeLayout.preset, kParamPreset,
-      "PRESET", presetStyle), kCtrlTagPreset);
-
-    pGraphics->AttachControl(new WheelTabControl(shapeLayout.character, kParamReverbCharacter,
-      {"MATRIX", "ROOM", "HALL", "PLATE"}, "CHARACTER", toggleStyle,
-      EVShape::Rectangle, EDirection::Horizontal), kCtrlTagCharacter);
-    pGraphics->AttachControl(new WheelTabControl(shapeLayout.loudness, kParamLoudness,
-      {"OFF", "AUTO", "LOCK"}, "LOUDNESS", toggleStyle,
-      EVShape::Rectangle, EDirection::Horizontal), kCtrlTagLoudness);
-    pGraphics->AttachControl(new TailButtonControl(shapeLayout.postTail, kParamPostTail),
-      kCtrlTagPostTail);
-
-    pGraphics->AttachControl(new WheelTabControl(shapeLayout.tensionTarget, kParamTensionTarget,
-      {"OFF", "VOL", "FILTER"}, "TENSION", toggleStyle,
-      EVShape::Rectangle, EDirection::Horizontal), kCtrlTagTensionTarget);
-    pGraphics->AttachControl(new WheelTabControl(shapeLayout.tensionRate, kParamTensionRate,
-      {"1/4", "1/8", "1/16", "1/32"}, "TENSION RATE", toggleStyle,
-      EVShape::Rectangle, EDirection::Horizontal), kCtrlTagTensionRate);
-
-    const IVStyle depthSliderStyle = toggleStyle
-      .WithColor(kFG, kColorSteel)
-      .WithColor(kFR, kColorKnobTrack)
-      .WithColor(kX1, kColorSteel)
-      .WithDrawFrame(false)
-      .WithShowValue(true)
-      .WithWidgetFrac(1.f);
-    pGraphics->AttachControl(new IVSliderControl(shapeLayout.tensionDepth, kParamTensionDepth,
-      "TENSION DEPTH", depthSliderStyle, true, EDirection::Horizontal,
-      DEFAULT_GEARING, 8.f, 3.f), kCtrlTagTensionDepth);
-
-    pGraphics->AttachControl(new WheelTabControl(shapeLayout.gateRegion, kParamGateRegion,
-      {"OFF", "1 BEAT", "2 BEATS", "BAR"}, "LAST-BAR GATE", toggleStyle,
-      EVShape::Rectangle, EDirection::Horizontal), kCtrlTagGateRegion);
-    pGraphics->AttachControl(new WheelTabControl(shapeLayout.gateStep, kParamGateRate,
-      {"1/8", "1/16", "1/32"}, "GATE STEP", toggleStyle,
-      EVShape::Rectangle, EDirection::Horizontal), kCtrlTagGateRate);
-
-    // Manual BPM box: drag / wheel / double-click to type. 0 = follow host tempo.
-    pGraphics->AttachControl(new IVNumberBoxControl(shapeLayout.manualBpm, kParamManualBpm,
-      nullptr, "BPM (0 = HOST)", toggleStyle, false, 0., 0., rvrse::kManualBpmMax, "%0.0f"),
-      kCtrlTagManualBpm);
-
-    // ── Hit panel contents ──────────────────────────────────────────────
-    // Section label
-    pGraphics->AttachControl(new ITextControl(shapeLayout.hitLabel, "HIT / TAIL",
-      IText(17, kColorBlue, "Roboto-Bold", EAlign::Near, EVAlign::Middle)), kCtrlTagHitSectionLabel);
-
-    // Hit Volume knob (blue accent — blue body)
-    const IColor kKnobBodyBlue {255, 0x28, 0x4A, 0x7A}; // deep blue body
-    const IVStyle hitKnobStyle = knobStyle
-      .WithColor(kFG, kKnobBodyBlue)
-      .WithColor(kFR, IColor(255, 0x10, 0x30, 0x58)) // dark blue outline
-      .WithColor(kX1, kColorBlue)
-      .WithColor(kHL, kColorBlue)
-      .WithColor(kPR, kColorBlue);
-
-    pGraphics->AttachControl(new SilverKnobControl(shapeLayout.hitVol, kParamHitVolume,
-      "VOLUME", hitKnobStyle, true), kCtrlTagHitVolume);
-
-    // Hit waveform preview — between volume knob and bottom area
-    // Hit waveform preview — below the volume knob
-    pGraphics->AttachControl(new rvrse::HitPreviewControl(shapeLayout.hitPreview), kCtrlTagHitPreview);
+    // ── TAIL page ─────────────────────────────────────────────────────────────────
+    addKnob(kCtrlTagHitVolume, kParamHitVolume, "VOLUME", knobStyle, "Hit volume in dB");
+    pGraphics->AttachControl(new TailButtonControl(rect(kCtrlTagPostTail), kParamPostTail), kCtrlTagPostTail);
+    pGraphics->AttachControl(new rvrse::HitPreviewControl(rect(kCtrlTagHitPreview)), kCtrlTagHitPreview);
     if (auto* pHitPreview = static_cast<rvrse::HitPreviewControl*>(pGraphics->GetControlWithTag(kCtrlTagHitPreview)))
     {
       pHitPreview->SetTrimCommitCallback([this](double trimStartMs, double trimEndMs) {
@@ -1252,18 +1642,150 @@ RVRSE::RVRSE(const InstanceInfo& info)
       });
     }
 
-    // Page tabs (RISER | TAIL): switch which group of controls is visible.
-    pGraphics->AttachControl(new IVTabSwitchControl(shapeLayout.tabs,
+    // ── NOISE page ────────────────────────────────────────────────────────────────
+    pGraphics->AttachControl(new WheelMenuControl(rect(kCtrlTagNoiseType), kParamNoiseType,
+      "NOISE", presetStyle), kCtrlTagNoiseType);
+    SetTip(kCtrlTagNoiseType, "Noise type: WHITE bright, PINK softer, BROWN dark rumble, BLUE very bright, "
+                              "DUST and CRACKLE = sparse clicks, WIND = moving rumble, MY NOISE = your own file");
+    pGraphics->AttachControl(new ActionButtonControl(rect(kCtrlTagNoiseLoad), "LOAD NOISE",
+      "Load your own noise or texture (WAV / AIFF). It is looped and used as MY NOISE.",
       [this](IControl* pCaller) {
-        mActiveTab = pCaller->As<ISwitchControlBase>()->GetSelectedIdx();
-        ApplyPageVisibility(pCaller->GetUI(), mActiveTab);
+        WDL_String fileName;
+        WDL_String path;
+        pCaller->GetUI()->PromptForFile(fileName, path, EFileAction::Open,
+          rvrse::kSupportedAudioExts,
+          [this](const WDL_String& fileName, const WDL_String& path) {
+            if (fileName.GetLength() > 0)
+            {
+              std::filesystem::path selectedPath(fileName.Get());
+              if (!selectedPath.is_absolute() && path.GetLength() > 0)
+                selectedPath = std::filesystem::path(path.Get()) / selectedPath;
+              const std::string normalizedPath = selectedPath.lexically_normal().string();
+              LoadUserNoiseFromFile(normalizedPath.c_str());
+            }
+          });
+      }), kCtrlTagNoiseLoad);
+    pGraphics->AttachControl(new PageTabsControl(rect(kCtrlTagNoiseMode), {"RISER", "HIT"}, mNoiseMode,
+      nullptr,
+      [this, pGraphics](int mode) {
+        mNoiseMode = mode;
+        ApplyUiVisibility(pGraphics);
       },
-      {"RISER", "TAIL"}, "", pageTabStyle, EVShape::Rectangle, EDirection::Horizontal),
-      kCtrlTagPageTabs);
-    pGraphics->GetControlWithTag(kCtrlTagPageTabs)->SetValue(mActiveTab == 0 ? 0.0 : 1.0);
-    // The separate HIT panel background is not used any more (one main panel).
-    pGraphics->GetControlWithTag(kCtrlTagHitPanel)->Hide(true);
-    ApplyPageVisibility(pGraphics, mActiveTab);
+      nullptr), kCtrlTagNoiseMode);
+    SetTip(kCtrlTagNoiseMode, "RISER: the noise sweep. HIT: a noise burst that plays on the beat");
+
+    addTabs(kCtrlTagNoiseFilterType, kParamNoiseFilterType, labelsOf(rvrse::kFxFilterTypeLabels, rvrse::kNumFxFilterTypes), "",
+      plainTabStyle, "Filter: LP = low-pass (classic whoosh), BP = band-pass, HP = high-pass");
+    addTabs(kCtrlTagNoiseSlope, kParamNoiseSlope, labelsOf(rvrse::kNoiseSlopeLabels, rvrse::kNumNoiseSlopes), "", plainTabStyle,
+      "Filter slope: 24 dB is steeper and more dramatic");
+    addKnob(kCtrlTagNoiseStart, kParamNoiseStartHz, "START", knobStyle, "Filter cutoff at the start of the sweep");
+    addKnob(kCtrlTagNoiseEnd, kParamNoiseEndHz, "END", knobStyle, "Filter cutoff at the end of the sweep (on the beat)");
+    addKnob(kCtrlTagNoiseRes, kParamNoiseResonance, "RESONANCE", knobStyle, "Filter resonance: the whistling edge of the sweep");
+    addKnob(kCtrlTagNoiseDrive, kParamNoiseDrive, "DRIVE", knobStyle, "Saturation before the filter");
+
+    addTabs(kCtrlTagNoiseCurve, kParamNoiseCurve, labelsOf(rvrse::kNoiseCurveLabels, rvrse::kNumNoiseCurves), "", plainTabStyle,
+      "Sweep curve: LINEAR even, SLOW starts slowly, FAST opens early, S-CURVE smooth, LATE opens at the very end");
+    addTabs(kCtrlTagNoiseLength, kParamNoiseLength, labelsOf(rvrse::kNoiseLengthLabels, rvrse::kNumNoiseLengths), "BARS", toggleStyle,
+      "Length of the noise riser in bars (it ends exactly on the beat)");
+    addKnob(kCtrlTagNoiseVolume, kParamNoiseVolume, "LEVEL", knobStyle, "Noise level in dB");
+    addKnob(kCtrlTagNoiseGrow, kParamNoiseGrow, "GROW", knobStyle, "How much the noise gets louder towards the end");
+    addKnob(kCtrlTagNoiseWobble, kParamNoiseWobble, "WOBBLE", knobStyle, "Tempo-synced wobble of the filter");
+    addKnob(kCtrlTagNoiseMotion, kParamNoiseMotion, "MOTION", knobStyle, "Slow auto-pan across the stereo field");
+
+    addToggle(kCtrlTagNoiseFxReverb, kParamNoiseFxReverb, "REVERB",
+      "Send the noise through the reverb settings of the RISER page");
+    addToggle(kCtrlTagNoiseFxDelay, kParamNoiseFxDelay, "DELAY",
+      "Send the noise through the delay settings of the RISER page");
+    addToggle(kCtrlTagNoiseFxFx, kParamFxApplyNoise, "FX",
+      "Apply the FX page (Tension LFO and Gate) to the noise. Same switch as on the FX page.");
+
+    addTabs(kCtrlTagHitSource, kParamHitSource, labelsOf(rvrse::kHitSourceLabels, rvrse::kNumHitSources), "HIT FROM", toggleStyle,
+      "What plays on the beat: your sample, a synthesized noise hit, or both");
+    addTabs(kCtrlTagNHitShape, kParamNHitShape, labelsOf(rvrse::kNoiseHitShapeLabels, rvrse::kNumNoiseHitShapes), "ENVELOPE", toggleStyle,
+      "Hit envelope: BOOM = soft decay, SNAP = very short, CRASH = bright and long, SWELL = rises then stops, GATED = hard cut");
+    addTabs(kCtrlTagNHitDecay, kParamNHitDecay, labelsOf(rvrse::kNoiseHitDecayLabels, rvrse::kNumNoiseHitDecays), "DECAY", toggleStyle,
+      "Length of the hit as a note value (1/16 ... 1)");
+    addKnob(kCtrlTagNHitAttack, kParamNHitAttack, "ATTACK", knobStyle, "Fade-in of the hit (0 = instant)");
+    addKnob(kCtrlTagNHitSub, kParamNHitSub, "SUB", knobStyle, "Amount of the sub-bass sine under the noise");
+    addKnob(kCtrlTagNHitPitch, kParamNHitSubPitch, "SUB PITCH", knobStyle, "Pitch of the sub-bass sine (Hz)");
+
+    // ── FX page ───────────────────────────────────────────────────────────────────
+    addTabs(kCtrlTagTensionTarget, kParamTensionTarget, {"OFF", "VOL", "FILTER", "PAN"}, "TARGET", toggleStyle,
+      "What the LFO moves: nothing, volume, a filter or the stereo position");
+    addTabs(kCtrlTagLfoShape, kParamLfoShape, labelsOf(rvrse::kLfoShapeLabels, rvrse::kNumLfoShapes), "CURVE", toggleStyle,
+      "Shape of the LFO curve");
+    addTabs(kCtrlTagTensionRate, kParamTensionRate, {"1/4", "1/8", "1/16", "1/32"}, "RATE", toggleStyle,
+      "LFO speed as a note value (follows the tempo)");
+    addTabs(kCtrlTagLfoFilterType, kParamLfoFilterType, labelsOf(rvrse::kFxFilterTypeLabels, rvrse::kNumFxFilterTypes), "FILTER", toggleStyle,
+      "Filter type used when the target is FILTER");
+    const IVStyle depthSliderStyle = toggleStyle
+      .WithColor(kFG, kColorSteel)
+      .WithColor(kFR, kColorKnobTrack)
+      .WithColor(kX1, kColorGold)
+      .WithDrawFrame(false)
+      .WithShowValue(true)
+      .WithWidgetFrac(1.f);
+    pGraphics->AttachControl(new IVSliderControl(rect(kCtrlTagTensionDepth), kParamTensionDepth,
+      "DEPTH", depthSliderStyle, true, EDirection::Horizontal,
+      DEFAULT_GEARING, 8.f, 3.f), kCtrlTagTensionDepth);
+    SetTip(kCtrlTagTensionDepth, "How strongly the LFO moves the target");
+
+    addTabs(kCtrlTagGateRegion, kParamGateRegion, {"OFF", "1 BEAT", "2 BEATS", "BAR"}, "REGION", toggleStyle,
+      "How much of the end of the riser is chopped by the gate");
+    addTabs(kCtrlTagGateRate, kParamGateRate, {"1/8", "1/16", "1/32"}, "STEP", toggleStyle,
+      "Gate step as a note value");
+
+    addToggle(kCtrlTagFxApplyRiser, kParamFxApplyRiser, "RISER",
+      "Apply the FX page to the sample riser");
+    addToggle(kCtrlTagFxApplyNoise, kParamFxApplyNoise, "NOISE",
+      "Apply the FX page to the noise riser");
+
+    // ── Page tabs (RISER | TAIL | NOISE | FX) ───────────────────────────────────────
+    const auto toggleLayer = [this](int self, int other) {
+      if (GetParam(self)->Value() > 0.5)
+      {
+        if (GetParam(other)->Value() < 0.5)
+          SetParamFromUI(other, 1.0); // at least one of RISER / NOISE stays on
+        SetParamFromUI(self, 0.0);
+      }
+      else
+        SetParamFromUI(self, 1.0);
+    };
+    pGraphics->AttachControl(new PageTabsControl(rect(kCtrlTagPageTabs), {"RISER", "TAIL", "NOISE", "FX"}, mActiveTab,
+      [this](int tab) {
+        switch (tab)
+        {
+          case 0: return GetParam(kParamRiserOn)->Value() > 0.5;
+          case 1: return GetParam(kParamPostTail)->Value() > 0.5;
+          case 2: return GetParam(kParamNoiseOn)->Value() > 0.5;
+          default: return GetParam(kParamFxOn)->Value() > 0.5;
+        }
+      },
+      [this, pGraphics](int tab) {
+        mActiveTab = tab;
+        ApplyUiVisibility(pGraphics);
+      },
+      [this, toggleLayer](int tab) {
+        switch (tab)
+        {
+          case 0: toggleLayer(kParamRiserOn, kParamNoiseOn); break;
+          case 1: SetParamFromUI(kParamPostTail, GetParam(kParamPostTail)->Value() > 0.5 ? 0.0 : 1.0); break;
+          case 2: toggleLayer(kParamNoiseOn, kParamRiserOn); break;
+          default: SetParamFromUI(kParamFxOn, GetParam(kParamFxOn)->Value() > 0.5 ? 0.0 : 1.0); break;
+        }
+      }), kCtrlTagPageTabs);
+
+    // Decorative blocks never take the mouse (tooltips of the controls on top still work).
+    for (const int tag : {kCtrlTagCardNoiseSource, kCtrlTagCardNoiseFilter, kCtrlTagCardNoiseSweep,
+                          kCtrlTagCardNoiseFx, kCtrlTagCardNoiseHit, kCtrlTagCardDelay, kCtrlTagCardFxApply,
+                          kCtrlTagDelayLabel, kCtrlTagNoiseFilterLabel, kCtrlTagNoiseSweepLabel,
+                          kCtrlTagNoiseFxLabel, kCtrlTagNoiseHitLabel, kCtrlTagFxApplyLabel})
+    {
+      if (auto* pCtrl = pGraphics->GetControlWithTag(tag))
+        pCtrl->SetIgnoreMouse(true);
+    }
+
+    ApplyUiVisibility(pGraphics);
 
     // Purely decorative/read-only controls should not swallow file drops.
     for (const int tag : {
@@ -1283,7 +1805,16 @@ RVRSE::RVRSE(const InstanceInfo& info)
            kCtrlTagHitSectionLabel,
            kCtrlTagExportStatus,
            kCtrlTagMasterVolLabel,
-           kCtrlTagMasterVolValue
+           kCtrlTagMasterVolValue,
+           kCtrlTagCardRiser,
+           kCtrlTagCardSound,
+           kCtrlTagCardReverb,
+           kCtrlTagCardTail,
+           kCtrlTagCardTension,
+           kCtrlTagCardGate,
+           kCtrlTagFxTensionLabel,
+           kCtrlTagFxGateLabel,
+           kCtrlTagPreviewTransportBg
           })
     {
       if (auto* pCtrl = pGraphics->GetControlWithTag(tag))
@@ -1353,6 +1884,31 @@ void RVRSE::SetParamFromUI(int paramIdx, double value)
     SendParameterValueFromDelegate(paramIdx, param->GetNormalized(), true);
 }
 
+#if IPLUG_EDITOR
+void RVRSE::ApplyUiVisibility(IGraphics* pGraphics)
+{
+  if (!pGraphics)
+    return;
+  const bool delaySync = GetParam(kParamDelaySync)->Value() > 0.5;
+  mLastDelaySyncUi = delaySync ? 1 : 0;
+  for (int tag = 0; tag < kNumCtrlTags; ++tag)
+  {
+    IControl* pCtrl = pGraphics->GetControlWithTag(tag);
+    if (!pCtrl)
+      continue;
+    const int page = mUiPage[static_cast<size_t>(tag)];
+    const int mode = mUiMode[static_cast<size_t>(tag)];
+    bool visible = (page == -1 || page == mActiveTab) && (mode < 0 || mode == mNoiseMode);
+    if (tag == kCtrlTagDelayNote && !delaySync)
+      visible = false;
+    if (tag == kCtrlTagDelayMs && delaySync)
+      visible = false;
+    pCtrl->Hide(!visible);
+  }
+  pGraphics->SetAllControlsDirty();
+}
+#endif
+
 void RVRSE::ApplyPreset(int presetIdx)
 {
   if (presetIdx < 0 || presetIdx >= rvrse::kNumPresetEntries)
@@ -1375,6 +1931,7 @@ void RVRSE::ApplyPreset(int presetIdx)
 void RVRSE::ClearLoadedSampleState()
 {
   mSampleFilePath.clear();
+  mHasRealSample.store(false, std::memory_order_release);
 
   {
     std::lock_guard<std::mutex> lock(mSampleMutex);
@@ -1401,6 +1958,9 @@ void RVRSE::ClearLoadedSampleState()
   mWaveformLastSourceHit.reset();
   mWaveformLastCommittedTrimStart = -1;
   mWaveformLastCommittedTrimEnd = -1;
+
+  // Noise-only use: keep the pipeline running with a silent stand-in sample.
+  InstallPlaceholderSample();
 }
 
 void RVRSE::QueueSampleLoadError(const char* errorMessage, bool clearLoadedState)
@@ -1608,6 +2168,8 @@ void RVRSE::StartExportFromUI()
       }).detach();
 
       auto trimmedHit = BuildTrimmedSampleCopy(hit, committedTrimRange);
+      trimmedHit = BuildExportHit(trimmedHit, mProcessor.peekNoiseHit(),
+        static_cast<rvrse::EHitSource>(std::clamp(static_cast<int>(GetParam(kParamHitSource)->Value()), 0, rvrse::kNumHitSources - 1)));
       std::thread([exportUiState, exportOpState, exportPath = normalizedExportPath, hit = trimmedHit, riser, renderConfig]() {
         rvrse::ExportRenderData renderedAudio;
         if (!hit || !rvrse::RenderNormalExport(*riser, *hit, renderConfig, renderedAudio))
@@ -1737,6 +2299,19 @@ void RVRSE::OnIdle()
       SendParameterValueFromDelegate(kParamTrimStartMs, pendingTrimNormalization.mTrimStartMs, false);
       SendParameterValueFromDelegate(kParamTrimEndMs, pendingTrimNormalization.mTrimEndMs, false);
     }
+  }
+
+  // Redraw controls whose look depends on parameters (tab stripes, DAW-sync check box)
+  if (GetUI())
+  {
+    if (mSelectCustomNoisePending.exchange(false, std::memory_order_acq_rel))
+      SetParamFromUI(kParamNoiseType, static_cast<double>(rvrse::kNoiseCustom));
+    const int syncNow = GetParam(kParamDelaySync)->Value() > 0.5 ? 1 : 0;
+    if (syncNow != mLastDelaySyncUi)
+      ApplyUiVisibility(GetUI());
+    for (const int tag : {kCtrlTagPageTabs, kCtrlTagBpmSync, kCtrlTagAutoGain})
+      if (auto* pCtrl = GetUI()->GetControlWithTag(tag))
+        pCtrl->SetDirty(false);
   }
 
   // Update BPM display when host tempo changes
@@ -2068,6 +2643,101 @@ void RVRSE::ShowUnsupportedFormatError(const char* errorMessage)
 }
 #endif
 
+void RVRSE::CommitLoadedSample(const std::shared_ptr<rvrse::SampleData>& newSample,
+                               double requestedTrimStartMs, double requestedTrimEndMs,
+                               double outputSampleRate, bool realSample)
+{
+    // Set first so the very first shape sent to the processor already knows whether the
+    // sample riser layer is real or only the silent placeholder.
+    mHasRealSample.store(realSample, std::memory_order_release);
+
+    const auto sourceTrimRange = rvrse::ResolveTrimRangeFrames(
+      newSample->NumFrames(), newSample->mSampleRate,
+      requestedTrimStartMs, requestedTrimEndMs, rvrse::kTrimMinRegionMs
+    );
+    const double normalizedTrimStartMs = rvrse::TrimRangeToStartMs(sourceTrimRange, newSample->mSampleRate);
+    const double normalizedTrimEndMs = rvrse::TrimRangeToEndMs(sourceTrimRange, newSample->NumFrames(), newSample->mSampleRate);
+
+    auto playSample = BuildPlaybackSampleFromSource(newSample, outputSampleRate);
+    const auto playbackTrimRange = playSample
+      ? rvrse::ResolveTrimRangeFrames(
+          playSample->NumFrames(), playSample->mSampleRate,
+          normalizedTrimStartMs, normalizedTrimEndMs, rvrse::kTrimMinRegionMs)
+      : rvrse::TrimRangeFrames {};
+    if (playSample && playSample->IsLoaded())
+    {
+      const int fadeFrames = rvrse::TrimMsToFrames(rvrse::kTrimEdgeFadeMs, playSample->mSampleRate);
+      rvrse::applyRegionEdgeFadeStereo(playSample->mLeft, playSample->mRight,
+                                       playbackTrimRange.mStartFrame, playbackTrimRange.mEndFrameExclusive,
+                                       fadeFrames);
+    }
+
+    const int sequenceId = mProcessor.setSample(newSample, normalizedTrimStartMs, normalizedTrimEndMs);
+    mLatestRequestedSequenceId.store(sequenceId, std::memory_order_release);
+
+    {
+      std::lock_guard<std::mutex> lock(mSampleMutex);
+      mSourceSample = newSample;
+      mPendingPlaySample = playSample;
+      mPendingTrimRangeRt = playbackTrimRange;
+      mPendingSequenceId = sequenceId;
+    }
+
+    mLoadState.store(rvrse::ESampleLoadState::Ready);
+    mLastTrimStartMs = normalizedTrimStartMs;
+    mLastTrimEndMs = normalizedTrimEndMs;
+
+    {
+      WDL_String displayStr;
+      displayStr.SetFormatted(256, "%s (%d Hz, %s, %.1fs)",
+        newSample->mFileName.c_str(),
+        static_cast<int>(newSample->mSampleRate),
+        newSample->mNumChannels == 1 ? "mono" : "stereo",
+        static_cast<double>(newSample->NumFrames()) / newSample->mSampleRate);
+
+      std::lock_guard<std::mutex> lock(mStatusTextMutex);
+      mPendingSampleStatusText = displayStr.Get();
+      if (std::abs(requestedTrimStartMs - normalizedTrimStartMs) > 0.5 ||
+          std::abs(requestedTrimEndMs - normalizedTrimEndMs) > 0.5)
+      {
+        mPendingTrimNormalization = {true, normalizedTrimStartMs, normalizedTrimEndMs};
+      }
+      if (!realSample)
+        mPendingSampleStatusText = "No sample loaded (noise only)";
+    }
+}
+
+void RVRSE::InstallPlaceholderSample()
+{
+  const double sr = GetSampleRate();
+  if (sr <= 0.0 || mHasRealSample.load(std::memory_order_acquire))
+    return;
+
+  {
+    std::lock_guard<std::mutex> lock(mSampleMutex);
+    if (mSourceSample)
+      return;
+  }
+  CommitLoadedSample(rvrse::MakePlaceholderSample(sr), 0.0, 0.0, sr, false);
+}
+
+void RVRSE::LoadUserNoiseFromFile(const char* filePath)
+{
+  if (!filePath || filePath[0] == '\0')
+    return;
+
+  mNoiseFilePath = filePath;
+  std::string pathCopy(filePath);
+  std::thread([this, pathCopy]() {
+    auto result = rvrse::LoadSample(pathCopy);
+    if (!result.success)
+      return;
+    auto noise = std::make_shared<rvrse::SampleData>(std::move(result.data));
+    std::atomic_store(&mUserNoise, noise);
+    mSelectCustomNoisePending.store(true, std::memory_order_release);
+  }).detach();
+}
+
 void RVRSE::LoadSampleFromFile(const char* filePath, bool preserveTrim)
 {
   mSampleFilePath = filePath;
@@ -2113,59 +2783,7 @@ void RVRSE::LoadSampleFromFile(const char* filePath, bool preserveTrim)
     if (result.success)
     {
       auto newSample = std::make_shared<rvrse::SampleData>(std::move(result.data));
-      const auto sourceTrimRange = rvrse::ResolveTrimRangeFrames(
-        newSample->NumFrames(), newSample->mSampleRate,
-        requestedTrimStartMs, requestedTrimEndMs, rvrse::kTrimMinRegionMs
-      );
-      const double normalizedTrimStartMs = rvrse::TrimRangeToStartMs(sourceTrimRange, newSample->mSampleRate);
-      const double normalizedTrimEndMs = rvrse::TrimRangeToEndMs(sourceTrimRange, newSample->NumFrames(), newSample->mSampleRate);
-
-      auto playSample = BuildPlaybackSampleFromSource(newSample, outputSampleRate);
-      const auto playbackTrimRange = playSample
-        ? rvrse::ResolveTrimRangeFrames(
-            playSample->NumFrames(), playSample->mSampleRate,
-            normalizedTrimStartMs, normalizedTrimEndMs, rvrse::kTrimMinRegionMs)
-        : rvrse::TrimRangeFrames {};
-      if (playSample && playSample->IsLoaded())
-      {
-        const int fadeFrames = rvrse::TrimMsToFrames(rvrse::kTrimEdgeFadeMs, playSample->mSampleRate);
-        rvrse::applyRegionEdgeFadeStereo(playSample->mLeft, playSample->mRight,
-                                         playbackTrimRange.mStartFrame, playbackTrimRange.mEndFrameExclusive,
-                                         fadeFrames);
-      }
-
-      const int sequenceId = mProcessor.setSample(newSample, normalizedTrimStartMs, normalizedTrimEndMs);
-      mLatestRequestedSequenceId.store(sequenceId, std::memory_order_release);
-
-      {
-        std::lock_guard<std::mutex> lock(mSampleMutex);
-        mSourceSample = newSample;
-        mPendingPlaySample = playSample;
-        mPendingTrimRangeRt = playbackTrimRange;
-        mPendingSequenceId = sequenceId;
-      }
-
-      mLoadState.store(rvrse::ESampleLoadState::Ready);
-      mLastTrimStartMs = normalizedTrimStartMs;
-      mLastTrimEndMs = normalizedTrimEndMs;
-
-      {
-        WDL_String displayStr;
-        displayStr.SetFormatted(256, "%s (%d Hz, %s, %.1fs)",
-          newSample->mFileName.c_str(),
-          static_cast<int>(newSample->mSampleRate),
-          newSample->mNumChannels == 1 ? "mono" : "stereo",
-          static_cast<double>(newSample->NumFrames()) / newSample->mSampleRate);
-
-        std::lock_guard<std::mutex> lock(mStatusTextMutex);
-        mPendingSampleStatusText = displayStr.Get();
-        if (std::abs(requestedTrimStartMs - normalizedTrimStartMs) > 0.5 ||
-            std::abs(requestedTrimEndMs - normalizedTrimEndMs) > 0.5)
-        {
-          mPendingTrimNormalization = {true, normalizedTrimStartMs, normalizedTrimEndMs};
-        }
-      }
-
+      CommitLoadedSample(newSample, requestedTrimStartMs, requestedTrimEndMs, outputSampleRate, true);
     }
     else
     {
@@ -2177,8 +2795,9 @@ void RVRSE::LoadSampleFromFile(const char* filePath, bool preserveTrim)
 // --- State persistence (save/restore with DAW project) ---
 
 // v1: legacy (params up to Riser Release not stored), v2: transition mode + params up to
-// Riser Release, v3: adds reverb character, tension, gate, post tail, loudness, preset.
-static constexpr int kStateChunkVersion = 3;
+// Riser Release, v3: adds reverb character, tension, gate, post tail, loudness, preset,
+// v4: adds the "MY NOISE" file path and the noise / delay / reverb / FX parameters.
+static constexpr int kStateChunkVersion = 4;
 
 bool RVRSE::SerializeState(IByteChunk& chunk) const
 {
@@ -2186,6 +2805,7 @@ bool RVRSE::SerializeState(IByteChunk& chunk) const
   chunk.PutStr(mSampleFilePath.c_str());
   const int transitionMode = mLegacyTransition.load(std::memory_order_acquire) ? 1 : 0;
   chunk.Put(&transitionMode);
+  chunk.PutStr(mNoiseFilePath.c_str());
   return SerializeParams(chunk);
 }
 
@@ -2211,10 +2831,18 @@ int RVRSE::UnserializeState(const IByteChunk& chunk, int startPos)
     legacyTransition = serializedMode != 0;
   }
 
+  WDL_String noisePathStr;
+  if (version >= 4)
+  {
+    startPos = chunk.GetStr(noisePathStr, startPos);
+    if (startPos < 0) return startPos;
+  }
+
   const int serializedParamCount = version == 1
     ? std::min(static_cast<int>(kParamRiserReleaseMs),
                (chunk.Size() - startPos) / static_cast<int>(sizeof(double)))
-    : (version == 2 ? kNumParamsLegacyChunk : static_cast<int>(kNumParams));
+    : (version == 2 ? kNumParamsLegacyChunk
+                    : (version == 3 ? kNumParamsChunkV3 : static_cast<int>(kNumParams)));
 
   std::array<double, kNumParams> restoredValues {};
   for (int paramIdx = 0; paramIdx < serializedParamCount; ++paramIdx)
@@ -2239,6 +2867,9 @@ int RVRSE::UnserializeState(const IByteChunk& chunk, int startPos)
   mProcessor.setRiserRelease(
     GetParam(kParamRiserReleaseMs)->Value(), transitionMode, GetRenderingOffline()
   );
+
+  if (noisePathStr.GetLength() > 0 && std::filesystem::is_regular_file(noisePathStr.Get()))
+    LoadUserNoiseFromFile(noisePathStr.Get());
 
   const std::string restoredPath(pathStr.Get());
   if (!restoredPath.empty())
@@ -2285,6 +2916,7 @@ void RVRSE::TriggerPlayback(int& riserPos,
   mVelocityGain = std::clamp(static_cast<float>(velocity) / 127.0f, 0.0f, 1.0f);
   mRiserFadeRemaining = 0;
   mHitFadeRemaining = 0;
+  mNoiseHitPos = -1;
   rvrse::stutterReset(mStutterState);
 
   if (riser && riser->IsReady())
@@ -2307,11 +2939,13 @@ void RVRSE::TriggerPlayback(int& riserPos,
     mHitOffset = riser->HitStartFrame();
 #endif
   }
-  else if (hit && hit->IsLoaded())
+  else if ((hit && hit->IsLoaded()) || mNoiseHitVoice)
   {
     riserPos = -1;
     mSamplesFromNoteOn = -1;
-    hitPos = 0;
+    hitPos = (mHitSourceMode != rvrse::kHitNoise && hit && hit->IsLoaded()) ? 0 : -1;
+    if (mHitSourceMode != rvrse::kHitSample && mNoiseHitVoice && mNoiseHitVoice->IsLoaded())
+      mNoiseHitPos = 0;
   }
 }
 
@@ -2319,7 +2953,7 @@ void RVRSE::StopPlayback(int& riserPos, int& hitPos)
 {
   if (riserPos >= 0)
     mRiserFadeRemaining = mFadeOutLength;
-  if (hitPos >= 0)
+  if (hitPos >= 0 || mNoiseHitPos >= 0)
     mHitFadeRemaining = mFadeOutLength;
 
   mSamplesFromNoteOn = -1;
@@ -2412,6 +3046,58 @@ void RVRSE::ProcessBlock(sample** inputs, sample** outputs, int nFrames)
       static_cast<int>(GetParam(kParamLoudness)->Value()));
     shape.mBeatsPerBar = beatsPerBar;
 
+    // FX page / layer switches
+    shape.mLfoShape = static_cast<rvrse::ELfoShape>(
+      std::clamp(static_cast<int>(GetParam(kParamLfoShape)->Value()), 0, rvrse::kNumLfoShapes - 1));
+    shape.mLfoFilterType = static_cast<rvrse::EFxFilterType>(
+      std::clamp(static_cast<int>(GetParam(kParamLfoFilterType)->Value()), 0, rvrse::kNumFxFilterTypes - 1));
+    // The sample riser is silent while only the placeholder sample exists.
+    shape.mRiserOn = GetParam(kParamRiserOn)->Value() >= 0.5 && mHasRealSample.load(std::memory_order_acquire);
+    shape.mFxOn = GetParam(kParamFxOn)->Value() >= 0.5;
+    shape.mFxApplyRiser = GetParam(kParamFxApplyRiser)->Value() >= 0.5;
+    shape.mFxApplyNoise = GetParam(kParamFxApplyNoise)->Value() >= 0.5;
+
+    // Reverb extras
+    shape.mReverbFx.mDecay = static_cast<float>(GetParam(kParamRevDecay)->Value() / 100.0);
+    shape.mReverbFx.mPreDelayMs = static_cast<float>(GetParam(kParamRevPreDelay)->Value());
+    shape.mReverbFx.mLowCutHz = static_cast<float>(GetParam(kParamRevLowCut)->Value());
+    shape.mReverbFx.mHighCutHz = static_cast<float>(GetParam(kParamRevHighCut)->Value());
+    shape.mReverbFx.mMix = static_cast<float>(GetParam(kParamRevMix)->Value() / 100.0);
+
+    // Delay
+    shape.mDelay.mType = static_cast<rvrse::EDelayType>(
+      std::clamp(static_cast<int>(GetParam(kParamDelayType)->Value()), 0, rvrse::kNumDelayTypes - 1));
+    shape.mDelay.mSync = GetParam(kParamDelaySync)->Value() >= 0.5;
+    shape.mDelay.mNoteIdx = static_cast<int>(GetParam(kParamDelayNote)->Value());
+    shape.mDelay.mTimeMs = GetParam(kParamDelayMs)->Value();
+    shape.mDelay.mFeedback = static_cast<float>(GetParam(kParamDelayFeedback)->Value() / 100.0);
+    shape.mDelay.mLowCutHz = static_cast<float>(GetParam(kParamDelayLowCut)->Value());
+    shape.mDelay.mHighCutHz = static_cast<float>(GetParam(kParamDelayHighCut)->Value());
+    shape.mDelay.mMix = static_cast<float>(GetParam(kParamDelayMix)->Value() / 100.0);
+
+    // Noise riser layer
+    const auto userNoise = std::atomic_load(&mUserNoise);
+    shape.mNoise.mEnabled = GetParam(kParamNoiseOn)->Value() >= 0.5;
+    shape.mNoise.mType = static_cast<rvrse::ENoiseType>(
+      std::clamp(static_cast<int>(GetParam(kParamNoiseType)->Value()), 0, rvrse::kNumNoiseTypes - 1));
+    shape.mNoise.mFilter = static_cast<rvrse::EFxFilterType>(
+      std::clamp(static_cast<int>(GetParam(kParamNoiseFilterType)->Value()), 0, rvrse::kNumFxFilterTypes - 1));
+    shape.mNoise.mStartHz = static_cast<float>(GetParam(kParamNoiseStartHz)->Value());
+    shape.mNoise.mEndHz = static_cast<float>(GetParam(kParamNoiseEndHz)->Value());
+    shape.mNoise.mResonance = static_cast<float>(GetParam(kParamNoiseResonance)->Value() / 100.0);
+    shape.mNoise.mSlopeIdx = static_cast<int>(GetParam(kParamNoiseSlope)->Value());
+    shape.mNoise.mDrive = static_cast<float>(GetParam(kParamNoiseDrive)->Value() / 100.0);
+    shape.mNoise.mCurve = static_cast<rvrse::ENoiseCurve>(
+      std::clamp(static_cast<int>(GetParam(kParamNoiseCurve)->Value()), 0, rvrse::kNumNoiseCurves - 1));
+    shape.mNoise.mLengthIdx = static_cast<int>(GetParam(kParamNoiseLength)->Value());
+    shape.mNoise.mGain = std::pow(10.0f, static_cast<float>(GetParam(kParamNoiseVolume)->Value()) / 20.0f);
+    shape.mNoise.mGrow = static_cast<float>(GetParam(kParamNoiseGrow)->Value() / 100.0);
+    shape.mNoise.mWobble = static_cast<float>(GetParam(kParamNoiseWobble)->Value() / 100.0);
+    shape.mNoise.mMotion = static_cast<float>(GetParam(kParamNoiseMotion)->Value() / 100.0);
+    shape.mNoise.mFxReverb = GetParam(kParamNoiseFxReverb)->Value() >= 0.5;
+    shape.mNoise.mFxDelay = GetParam(kParamNoiseFxDelay)->Value() >= 0.5;
+    shape.mNoise.mUserNoise = userNoise;
+
     if (!mHasLastShape || !rvrse::SameShape(shape, mLastShape))
     {
       mHasLastShape = true;
@@ -2419,6 +3105,35 @@ void RVRSE::ProcessBlock(sample** inputs, sample** outputs, int nFrames)
       mProcessor.setShape(shape, offline);
     }
   }
+
+  // Propagate the noise hit settings (rendered on a background thread; only on change).
+  const auto hitSource = static_cast<rvrse::EHitSource>(
+    std::clamp(static_cast<int>(GetParam(kParamHitSource)->Value()), 0, rvrse::kNumHitSources - 1));
+  {
+    rvrse::NoiseHitSettings noiseHit;
+    noiseHit.mSource = hitSource;
+    noiseHit.mShape = static_cast<rvrse::ENoiseHitShape>(
+      std::clamp(static_cast<int>(GetParam(kParamNHitShape)->Value()), 0, rvrse::kNumNoiseHitShapes - 1));
+    noiseHit.mAttack = static_cast<float>(GetParam(kParamNHitAttack)->Value() / 100.0);
+    noiseHit.mSub = static_cast<float>(GetParam(kParamNHitSub)->Value() / 100.0);
+    noiseHit.mSubPitchHz = static_cast<float>(GetParam(kParamNHitSubPitch)->Value());
+    noiseHit.mDecayIdx = static_cast<int>(GetParam(kParamNHitDecay)->Value());
+    noiseHit.mNoiseType = static_cast<rvrse::ENoiseType>(
+      std::clamp(static_cast<int>(GetParam(kParamNoiseType)->Value()), 0, rvrse::kNumNoiseTypes - 1));
+    noiseHit.mUserNoise = std::atomic_load(&mUserNoise);
+
+    const bool bpmChanged = std::abs(hostBPM - mLastNoiseHitBpm) > 1e-9;
+    if (!mHasLastNoiseHit || bpmChanged || !rvrse::SameNoiseHit(noiseHit, mLastNoiseHit))
+    {
+      mHasLastNoiseHit = true;
+      mLastNoiseHit = noiseHit;
+      mLastNoiseHitBpm = hostBPM;
+      mProcessor.setNoiseHit(noiseHit, hostBPM);
+    }
+  }
+  const auto noiseHitBuffer = mProcessor.peekNoiseHit();
+  mNoiseHitVoice = noiseHitBuffer;
+  mHitSourceMode = hitSource;
 
   // Propagate Stretch Quality (triggers stretch rebuild if changed)
   if (stretchQuality != mLastStretchQuality)
@@ -2625,44 +3340,72 @@ void RVRSE::ProcessBlock(sample** inputs, sample** outputs, int nFrames)
       }
     }
 
-    // --- Check if it's time to fire the hit ---
-    if (mSamplesFromNoteOn >= 0 && hitPos < 0)
+    // --- Check if it's time to fire the hit (sample voice and / or noise voice) ---
+    const bool sampleHitOn = mHitSourceMode != rvrse::kHitNoise;
+    const bool noiseHitOn = mHitSourceMode != rvrse::kHitSample &&
+                            mNoiseHitVoice && mNoiseHitVoice->IsLoaded();
+    if (mSamplesFromNoteOn >= 0 && hitPos < 0 && mNoiseHitPos < 0)
     {
-      if (mSamplesFromNoteOn >= mHitOffset && hit && hit->IsLoaded() && hitTrimLength > 0)
+      if (mSamplesFromNoteOn >= mHitOffset)
       {
-        hitPos = 0; // Fire the hit!
+        if (sampleHitOn && hit && hit->IsLoaded() && hitTrimLength > 0)
+          hitPos = 0; // Fire the sample hit!
+        if (noiseHitOn)
+          mNoiseHitPos = 0; // Fire the noise hit!
       }
       mSamplesFromNoteOn++;
     }
 
-    // --- Generate hit output ---
+    // --- Generate hit output (shared fade-out for both hit voices) ---
     float hitL = 0.0f;
     float hitR = 0.0f;
+    const bool hitFading = mHitFadeRemaining > 0;
+    const float hitFadeGain = hitFading
+      ? static_cast<float>(mHitFadeRemaining) / static_cast<float>(mFadeOutLength)
+      : 1.0f;
 
     if (hitPos >= 0 && hit && hit->IsLoaded())
     {
       if (hitPos < hitTrimLength)
       {
         const int sampleIdx = hitTrimStart + hitPos;
-        hitL = hit->mLeft[sampleIdx] * mVelocityGain * hitVolumeGain;
-        hitR = hit->mRight[sampleIdx] * mVelocityGain * hitVolumeGain;
-
-        if (mHitFadeRemaining > 0)
-        {
-          const float fadeGain = static_cast<float>(mHitFadeRemaining) / static_cast<float>(mFadeOutLength);
-          hitL *= fadeGain;
-          hitR *= fadeGain;
-          mHitFadeRemaining--;
-          if (mHitFadeRemaining == 0) hitPos = -1;
-        }
-
-        if (hitPos >= 0) hitPos++;
+        hitL = hit->mLeft[sampleIdx] * mVelocityGain * hitVolumeGain * hitFadeGain;
+        hitR = hit->mRight[sampleIdx] * mVelocityGain * hitVolumeGain * hitFadeGain;
+        hitPos++;
       }
       else
       {
-        // Hit finished naturally
+        // Sample hit finished naturally
         hitPos = -1;
-        mSamplesFromNoteOn = -1;
+        if (mNoiseHitPos < 0)
+          mSamplesFromNoteOn = -1;
+      }
+    }
+
+    if (mNoiseHitPos >= 0 && mNoiseHitVoice && mNoiseHitVoice->IsLoaded())
+    {
+      if (mNoiseHitPos < mNoiseHitVoice->NumFrames())
+      {
+        hitL += mNoiseHitVoice->mLeft[mNoiseHitPos] * mVelocityGain * hitVolumeGain * hitFadeGain;
+        hitR += mNoiseHitVoice->mRight[mNoiseHitPos] * mVelocityGain * hitVolumeGain * hitFadeGain;
+        mNoiseHitPos++;
+      }
+      else
+      {
+        // Noise hit finished naturally
+        mNoiseHitPos = -1;
+        if (hitPos < 0)
+          mSamplesFromNoteOn = -1;
+      }
+    }
+
+    if (hitFading)
+    {
+      mHitFadeRemaining--;
+      if (mHitFadeRemaining == 0)
+      {
+        hitPos = -1;
+        mNoiseHitPos = -1;
       }
     }
 
@@ -2695,5 +3438,9 @@ void RVRSE::OnReset()
 
   // Update the offline pipeline with the current sample rate
   mProcessor.setSampleRate(GetSampleRate());
+
+  // No sample yet: run on the silent placeholder so the noise riser / noise hit work.
+  if (mLoadState.load() == rvrse::ESampleLoadState::Empty)
+    InstallPlaceholderSample();
 }
 #endif

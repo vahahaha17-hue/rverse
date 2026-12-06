@@ -189,6 +189,7 @@ public:
       clearReverbCachesLocked();
     }
     rebuildAsync(EPipelineStage::Reverb);
+    renderNoiseHitAsync();
   }
 
   /// Set the stretch quality preset. Triggers stretch rebuild if changed.
@@ -223,6 +224,7 @@ public:
   /// Rebuilds only the cheap shape stage from the cached stretched riser.
   void setShape(const ShapeSettings& shape, bool offline = false)
   {
+    bool reverbChanged = false;
     {
       std::lock_guard<std::mutex> lock(mParamMutex);
       if (sameShape(mShape, shape)) return;
@@ -238,9 +240,36 @@ public:
         mLockedGainValid = false;
       }
 
+      reverbChanged = !SameReverbFx(mShape.mReverbFx, shape.mReverbFx);
       mShape = shape;
+      if (reverbChanged)
+        clearReverbCachesLocked();
     }
-    rebuild(EPipelineStage::Shape, offline);
+    if (reverbChanged)
+      rebuildAsync(EPipelineStage::Reverb);
+    else
+      rebuild(EPipelineStage::Shape, offline);
+  }
+
+  /// Configure the synthesized noise hit (rendered on a background thread).
+  void setNoiseHit(const NoiseHitSettings& settings, double bpm)
+  {
+    {
+      std::lock_guard<std::mutex> lock(mParamMutex);
+      const double useBpm = bpm > 0.0 ? bpm : kDefaultBPM;
+      if (mNoiseHitValid && SameNoiseHit(mNoiseHit, settings) && std::abs(mNoiseHitBpm - useBpm) < 1e-9)
+        return;
+      mNoiseHit = settings;
+      mNoiseHitBpm = useBpm;
+      mNoiseHitValid = true;
+    }
+    renderNoiseHitAsync();
+  }
+
+  /// Latest rendered noise hit (may be empty). Safe from any thread.
+  std::shared_ptr<SampleData> peekNoiseHit() const
+  {
+    return std::atomic_load(&mNoiseHitOutput);
   }
 
   // --- Audio-thread-safe polling ---
@@ -464,22 +493,104 @@ private:
     }
   }
 
-  /// Shape stage: copy the base riser, then LFO → gate → post tail → loudness.
+  /// Forward reverb on the noise layer (same character / lush / decay filters as the riser reverb).
+  void applyNoiseReverb(std::vector<float>& noiseL, std::vector<float>& noiseR,
+                        const ShapeSettings& shape, float lush, EReverbCharacter character,
+                        double sampleRate)
+  {
+    auto engine = MakeReverbEngine(character);
+    if (!engine || noiseL.empty() || noiseL.size() != noiseR.size())
+      return;
+
+    const size_t n = noiseL.size();
+    std::vector<float> wetL(n), wetR(n);
+    ReverbSettings rs;
+    rs.mLush = lush;
+    rs.mCharacter = character;
+    engine->ProcessStereo(noiseL.data(), noiseR.data(), wetL.data(), wetR.data(), n, sampleRate, rs);
+
+    const ReverbFxSettings& fx = shape.mReverbFx;
+    ApplyCutFilters(wetL, wetR, fx.mLowCutHz, fx.mHighCutHz, sampleRate);
+
+    const float mix = std::clamp(fx.mMix, 0.0f, 1.0f);
+    for (size_t i = 0; i < n; ++i)
+    {
+      noiseL[i] = noiseL[i] * (1.0f - mix) + wetL[i] * mix;
+      noiseR[i] = noiseR[i] * (1.0f - mix) + wetR[i] * mix;
+    }
+  }
+
+  /// Shape stage: copy the base riser, add the noise layer, then LFO → gate → delay →
+  /// post tail → loudness.
   std::shared_ptr<RiserData> buildShaped(const RiserData& base,
                                          const ShapeSettings& shape,
                                          double bpm,
                                          const std::vector<float>& tailL,
-                                         const std::vector<float>& tailR)
+                                         const std::vector<float>& tailR,
+                                         float lush,
+                                         EReverbCharacter character)
   {
     auto riser = std::make_shared<RiserData>(base);
+    const double sr = riser->mSampleRate;
 
-    ApplyTensionLfo(riser->mLeft, riser->mRight, riser->mBeatAnchorFrames, bpm,
-                    riser->mSampleRate, shape.mTensionTarget, shape.mTensionRateIdx,
-                    shape.mTensionDepth);
+    if (!shape.mRiserOn)
+    {
+      std::fill(riser->mLeft.begin(), riser->mLeft.end(), 0.0f);
+      std::fill(riser->mRight.begin(), riser->mRight.end(), 0.0f);
+    }
 
-    ApplyLastBarGate(riser->mLeft, riser->mRight, riser->mBeatAnchorFrames, bpm,
-                     riser->mSampleRate, shape.mGateRegion, shape.mGateRateIdx,
-                     shape.mBeatsPerBar);
+    // --- Noise layer (sweep ends on the beat anchor) ---
+    std::vector<float> noiseL, noiseR;
+    const bool noiseOn = shape.mNoise.mEnabled && bpm > 0.0;
+    if (noiseOn)
+    {
+      const int lengthFrames = NoiseLengthFrames(shape.mNoise, bpm, sr, shape.mBeatsPerBar);
+      if (lengthFrames > riser->mBeatAnchorFrames)
+      {
+        // Longer than the sample riser: shift everything later so the noise sweep fits.
+        const size_t shift = static_cast<size_t>(lengthFrames - riser->mBeatAnchorFrames);
+        riser->mLeft.insert(riser->mLeft.begin(), shift, 0.0f);
+        riser->mRight.insert(riser->mRight.begin(), shift, 0.0f);
+        riser->mBeatAnchorFrames += static_cast<int>(shift);
+      }
+      GenerateNoiseRiser(shape.mNoise, bpm, sr, shape.mBeatsPerBar, riser->NumFrames(),
+                         riser->mBeatAnchorFrames, riser->mEffectiveReleaseFrames, noiseL, noiseR);
+      if (shape.mNoise.mFxReverb)
+        applyNoiseReverb(noiseL, noiseR, shape, lush, character, sr);
+    }
+
+    // --- FX page: Tension LFO + gate ---
+    const auto applyFx = [&](std::vector<float>& l, std::vector<float>& r) {
+      ApplyFxLfo(l, r, riser->mBeatAnchorFrames, bpm, sr, static_cast<int>(shape.mTensionTarget),
+                 shape.mTensionRateIdx, shape.mTensionDepth, shape.mLfoShape, shape.mLfoFilterType);
+      ApplyLastBarGate(l, r, riser->mBeatAnchorFrames, bpm, sr, shape.mGateRegion,
+                       shape.mGateRateIdx, shape.mBeatsPerBar);
+    };
+    if (shape.mFxOn && shape.mFxApplyRiser)
+      applyFx(riser->mLeft, riser->mRight);
+    if (noiseOn && shape.mFxOn && shape.mFxApplyNoise)
+      applyFx(noiseL, noiseR);
+
+    // --- Delay (riser always when its mix is up, noise when its Delay switch is on) ---
+    if (DelayActive(shape.mDelay))
+    {
+      ApplyDelay(riser->mLeft, riser->mRight, shape.mDelay, bpm, sr);
+      if (noiseOn && shape.mNoise.mFxDelay)
+        ApplyDelay(noiseL, noiseR, shape.mDelay, bpm, sr);
+    }
+
+    // --- Sum the layers ---
+    if (noiseOn)
+    {
+      const size_t total = std::max(riser->mLeft.size(), noiseL.size());
+      riser->mLeft.resize(total, 0.0f);
+      riser->mRight.resize(total, 0.0f);
+      for (size_t i = 0; i < noiseL.size(); ++i)
+      {
+        riser->mLeft[i] += noiseL[i];
+        riser->mRight[i] += noiseR[i];
+      }
+    }
 
     if (shape.mPostTail)
       MixPostTail(riser->mLeft, riser->mRight, tailL, tailR,
@@ -555,7 +666,7 @@ private:
     // --- Shape-only rebuild: reuse the cached stretched base riser ---
     if (fromStage == EPipelineStage::Shape && cachedBase && cachedBase->IsReady())
     {
-      auto shaped = buildShaped(*cachedBase, shape, bpm, cachedTailL, cachedTailR);
+      auto shaped = buildShaped(*cachedBase, shape, bpm, cachedTailL, cachedTailR, lush, character);
       publish(shaped, generation);
       return;
     }
@@ -603,8 +714,17 @@ private:
       // buffer so the delay lines can decay naturally. Without this, the reverb
       // tail is truncated and the reversed riser has no "whoosh" build-up —
       // defeating the entire purpose of the effect.
+      // Reverb extras: pre-delay (silence in front of the source) and tail length (Decay).
+      const ReverbFxSettings reverbFx = shape.mReverbFx;
+      const size_t preDelayFrames = static_cast<size_t>(
+        std::clamp(reverbFx.mPreDelayMs, 0.0f, kReverbPreDelayMaxMs) * 0.001 * processingRate);
+      if (preDelayFrames > 0)
+      {
+        srcL.insert(srcL.begin(), preDelayFrames, 0.0f);
+        srcR.insert(srcR.begin(), preDelayFrames, 0.0f);
+      }
       const size_t srcFrames = srcL.size();
-      const size_t tailFrames = static_cast<size_t>(processingRate * kReverbTailSeconds);
+      const size_t tailFrames = static_cast<size_t>(processingRate * ReverbFxTailSeconds(reverbFx.mDecay));
       const size_t totalFrames = srcFrames + tailFrames;
 
       // Pad source with silence for the reverb tail
@@ -630,6 +750,18 @@ private:
         lushedL.data(), lushedR.data(),
         totalFrames, processingRate, reverbSettings
       );
+
+      // Reverb extras: dry/wet mix of the reverb output, then low / high cut.
+      if (reverbFx.mMix < 0.999f)
+      {
+        const float wetMix = std::clamp(reverbFx.mMix, 0.0f, 1.0f);
+        for (size_t i = 0; i < totalFrames; ++i)
+        {
+          lushedL[i] = srcL[i] * (1.0f - wetMix) + lushedL[i] * wetMix;
+          lushedR[i] = srcR[i] * (1.0f - wetMix) + lushedR[i] * wetMix;
+        }
+      }
+      ApplyCutFilters(lushedL, lushedR, reverbFx.mLowCutHz, reverbFx.mHighCutHz, processingRate);
 
       // Trim trailing silence so the stretcher doesn't waste work on dead air.
       // For quiet sources, clamp the threshold to the reverbed peak so a fixed
@@ -750,8 +882,34 @@ private:
     }
 
     // --- Stage 4: Shape (Tension LFO → gate → post tail → loudness) ---
-    auto shaped = buildShaped(*base, shape, bpm, tailL, tailR);
+    auto shaped = buildShaped(*base, shape, bpm, tailL, tailR, lush, character);
     publish(shaped, generation);
+  }
+
+  /// Render the noise hit on a background thread and publish it (latest request wins).
+  void renderNoiseHitAsync()
+  {
+    NoiseHitSettings settings;
+    double bpm = kDefaultBPM;
+    double sampleRate = 0.0;
+    bool valid = false;
+    {
+      std::lock_guard<std::mutex> lock(mParamMutex);
+      settings = mNoiseHit;
+      bpm = mNoiseHitBpm;
+      sampleRate = mOutputSampleRate;
+      valid = mNoiseHitValid;
+    }
+    if (!valid)
+      return;
+
+    const int myGen = mNoiseHitGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+    std::thread([this, settings, bpm, sampleRate, myGen]() {
+      auto hit = SynthesizeNoiseHit(settings, bpm, sampleRate);
+      if (mNoiseHitGeneration.load(std::memory_order_acquire) != myGen)
+        return;
+      std::atomic_store(&mNoiseHitOutput, hit);
+    }).detach();
   }
 
   /// Publish a finished riser if no newer rebuild has been requested.
@@ -805,6 +963,13 @@ private:
   std::vector<float> mCachedReverbedL;
   std::vector<float> mCachedReverbedR;
 #endif
+
+  // --- Noise hit (rendered separately, played by the audio thread as a second hit voice) ---
+  NoiseHitSettings mNoiseHit;
+  double mNoiseHitBpm = kDefaultBPM;
+  bool mNoiseHitValid = false;
+  std::shared_ptr<SampleData> mNoiseHitOutput;
+  std::atomic<int> mNoiseHitGeneration { 0 };
 
   // --- Output (lock-free handoff to audio thread) ---
   std::shared_ptr<RiserData> mRiserOutput;

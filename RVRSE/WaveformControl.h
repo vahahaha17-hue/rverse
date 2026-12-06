@@ -147,7 +147,7 @@ public:
     if (totalFrames == 0)
     {
       // Empty state — draw hint text
-      const IText emptyText(16, gui::kColorOnDarkMuted, "Roboto-Regular", EAlign::Center, EVAlign::Middle);
+      const IText emptyText(16, gui::kColorTextSecondary, "Roboto-Regular", EAlign::Center, EVAlign::Middle);
       g.DrawText(emptyText, "Load a sample or drop the sample file here to see the waveform", r);
       return;
     }
@@ -183,7 +183,7 @@ public:
         ? mFadeInFrac * static_cast<float>(mBeatAnchorFrames) / static_cast<float>(mRiserFrames)
         : 0.0f;
       DrawWaveform(g, mRiserPeaks, IRECT(r.L, r.T, riserEndX, r.B),
-                   gui::kColorGold, gui::kColorGold.WithOpacity(0.06f),
+                   gui::kColorWaveInk, gui::kColorWaveInk.WithOpacity(0.08f),
                    sharedPeak, mRiserGain, visualFadeInFrac);
     }
 
@@ -191,7 +191,7 @@ public:
     if (!mHitPeaks.IsEmpty())
     {
       DrawWaveform(g, mHitPeaks, IRECT(hitStartX, r.T, hitEndX, r.B),
-                   gui::kColorBlue, gui::kColorBlue.WithOpacity(0.06f),
+                   gui::kColorHitInk, gui::kColorHitInk.WithOpacity(0.08f),
                    sharedPeak, mHitGain, 0.f);
     }
 
@@ -204,31 +204,31 @@ public:
     }
 
     // Beat Anchor is the canonical visual separator.
-    g.DrawLine(gui::kColorSeparator, beatAnchorX, r.T + 4.f, beatAnchorX, r.B - 4.f, nullptr, 1.f);
+    g.DrawLine(gui::kColorGold, beatAnchorX, r.T + 4.f, beatAnchorX, r.B - 4.f, nullptr, 1.f);
 
     // Center line (zero axis)
-    g.DrawLine(gui::kColorSeparator, r.L, midY, r.R, midY, nullptr, 0.5f);
+    g.DrawLine(gui::kColorWaveLine, r.L, midY, r.R, midY, nullptr, 0.5f);
 
     // Playhead
     if (mPlayheadPos >= 0.f && mPlayheadPos <= 1.f)
     {
       const float px = r.L + w * mPlayheadPos;
-      g.DrawLine(gui::kColorHighlight, px, r.T, px, r.B, nullptr, 1.5f);
+      g.DrawLine(gui::kColorGold, px, r.T, px, r.B, nullptr, 1.5f);
       // Small glow effect
-      g.DrawLine(gui::kColorHighlight.WithOpacity(0.3f), px - 1.f, r.T, px - 1.f, r.B, nullptr, 1.f);
-      g.DrawLine(gui::kColorHighlight.WithOpacity(0.3f), px + 1.f, r.T, px + 1.f, r.B, nullptr, 1.f);
+      g.DrawLine(gui::kColorGold.WithOpacity(0.3f), px - 1.f, r.T, px - 1.f, r.B, nullptr, 1.f);
+      g.DrawLine(gui::kColorGold.WithOpacity(0.3f), px + 1.f, r.T, px + 1.f, r.B, nullptr, 1.f);
     }
 
     // Section labels — bottom corners
     if (mRiserFrames > 0)
     {
-      const IText riserLabel(11, gui::kColorGold.WithOpacity(0.4f), "Roboto-Regular", EAlign::Near, EVAlign::Middle);
+      const IText riserLabel(11, gui::kColorTextSecondary, "Roboto-Regular", EAlign::Near, EVAlign::Middle);
       IRECT labelR(r.L + 8.f, r.B - 18.f, beatAnchorX - 4.f, r.B - 4.f);
       g.DrawText(riserLabel, "RISER", labelR);
     }
     if (mHitFrames > 0)
     {
-      const IText hitLabel(11, gui::kColorBlue.WithOpacity(0.4f), "Roboto-Regular", EAlign::Far, EVAlign::Middle);
+      const IText hitLabel(11, gui::kColorTextSecondary, "Roboto-Regular", EAlign::Far, EVAlign::Middle);
       IRECT labelR(beatAnchorX + 4.f, r.B - 18.f, r.R - 8.f, r.B - 4.f);
       g.DrawText(hitLabel, "HIT", labelR);
     }
@@ -463,11 +463,11 @@ public:
     // Waveform background fill
     g.FillRect(gui::kColorWaveformBg, r);
     // Subtle border
-    g.DrawRect(gui::kColorSeparator, r, nullptr, 1.f);
+    g.DrawRect(gui::kColorWaveLine, r, nullptr, 1.f);
 
     if (mPeaks.IsEmpty())
     {
-      const IText emptyText(11, gui::kColorOnDarkMuted, "Roboto-Regular", EAlign::Center, EVAlign::Middle);
+      const IText emptyText(11, gui::kColorTextSecondary, "Roboto-Regular", EAlign::Center, EVAlign::Middle);
       g.DrawText(emptyText, "No sample", r);
       return;
     }
@@ -507,7 +507,7 @@ public:
       const float y1 = midY - maxVal * halfH;
       const float y2 = midY - minVal * halfH;
       const bool active = (x >= startX && x <= endX);
-      const IColor fillColor = active ? gui::kColorBlue : gui::kColorTextMuted.WithOpacity(0.65f);
+      const IColor fillColor = active ? gui::kColorHitInk : gui::kColorTextMuted.WithOpacity(0.65f);
       const IColor bgColor = active ? gui::kColorBlue.WithOpacity(0.06f) : gui::kColorTextMuted.WithOpacity(0.04f);
 
       g.DrawLine(bgColor, x, midY - halfH, x, midY + halfH, nullptr, 1.f);
@@ -515,7 +515,7 @@ public:
     }
 
     // Zero-axis line
-    g.DrawLine(gui::kColorSeparator, r.L, midY, r.R, midY, nullptr, 0.5f);
+    g.DrawLine(gui::kColorWaveLine, r.L, midY, r.R, midY, nullptr, 0.5f);
 
     DrawTrimHandle(g, startX, EHandle::Start);
     DrawTrimHandle(g, endX, EHandle::End);

@@ -10,6 +10,7 @@
 #include "Stutter.h"
 #include "TrimUtils.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -44,8 +45,53 @@ enum EParams
   kParamLoudness,
   kParamPreset,
   kParamManualBpm,   ///< 0 = follow host tempo, 20–300 = manual BPM override
+  // Added with the Red Beard Riser rework (state chunk v4) — always append.
+  kParamRiserOn,
+  kParamNoiseOn,
+  kParamFxOn,
+  kParamRevDecay,
+  kParamRevPreDelay,
+  kParamRevLowCut,
+  kParamRevHighCut,
+  kParamRevMix,
+  kParamDelayType,
+  kParamDelayNote,
+  kParamDelayMs,
+  kParamDelaySync,
+  kParamDelayFeedback,
+  kParamDelayLowCut,
+  kParamDelayHighCut,
+  kParamDelayMix,
+  kParamLfoShape,
+  kParamLfoFilterType,
+  kParamFxApplyRiser,
+  kParamFxApplyNoise,
+  kParamNoiseType,
+  kParamNoiseFilterType,
+  kParamNoiseStartHz,
+  kParamNoiseEndHz,
+  kParamNoiseResonance,
+  kParamNoiseSlope,
+  kParamNoiseDrive,
+  kParamNoiseCurve,
+  kParamNoiseLength,
+  kParamNoiseVolume,
+  kParamNoiseGrow,
+  kParamNoiseWobble,
+  kParamNoiseMotion,
+  kParamNoiseFxReverb,
+  kParamNoiseFxDelay,
+  kParamHitSource,
+  kParamNHitAttack,
+  kParamNHitSub,
+  kParamNHitSubPitch,
+  kParamNHitShape,
+  kParamNHitDecay,
   kNumParams
 };
+
+/// Number of parameters in state chunk version 3 (everything up to Manual BPM).
+constexpr int kNumParamsChunkV3 = kParamManualBpm + 1;
 
 /// Number of parameters in state chunk versions 1/2 (everything up to Riser Release).
 constexpr int kNumParamsLegacyChunk = kParamRiserReleaseMs + 1;
@@ -108,6 +154,33 @@ enum ECtrlTags
   kCtrlTagGateRate,
   kCtrlTagManualBpm,
   kCtrlTagPageTabs,
+  kCtrlTagCardRiser,
+  kCtrlTagCardSound,
+  kCtrlTagCardReverb,
+  kCtrlTagCardTail,
+  kCtrlTagCardTension,
+  kCtrlTagCardGate,
+  kCtrlTagAutoGain,
+  kCtrlTagBpmSync,
+  kCtrlTagFxTensionLabel,
+  kCtrlTagFxGateLabel,
+  // Delay card
+  kCtrlTagCardDelay, kCtrlTagDelayLabel, kCtrlTagDelayType, kCtrlTagDelayNote, kCtrlTagDelayMs,
+  kCtrlTagDelaySync, kCtrlTagDelayFeedback, kCtrlTagDelayLowCut, kCtrlTagDelayHighCut, kCtrlTagDelayMix,
+  // Reverb card knobs
+  kCtrlTagRevDecay, kCtrlTagRevPreDelay, kCtrlTagRevLowCut, kCtrlTagRevHighCut, kCtrlTagRevMix,
+  // NOISE page
+  kCtrlTagCardNoiseSource, kCtrlTagNoiseType, kCtrlTagNoiseLoad, kCtrlTagNoiseMode,
+  kCtrlTagCardNoiseFilter, kCtrlTagNoiseFilterLabel, kCtrlTagNoiseFilterType, kCtrlTagNoiseSlope,
+  kCtrlTagNoiseStart, kCtrlTagNoiseEnd, kCtrlTagNoiseRes, kCtrlTagNoiseDrive,
+  kCtrlTagCardNoiseSweep, kCtrlTagNoiseSweepLabel, kCtrlTagNoiseCurve, kCtrlTagNoiseLength,
+  kCtrlTagNoiseVolume, kCtrlTagNoiseGrow, kCtrlTagNoiseWobble, kCtrlTagNoiseMotion,
+  kCtrlTagCardNoiseFx, kCtrlTagNoiseFxLabel, kCtrlTagNoiseFxReverb, kCtrlTagNoiseFxDelay, kCtrlTagNoiseFxFx,
+  kCtrlTagCardNoiseHit, kCtrlTagNoiseHitLabel, kCtrlTagHitSource, kCtrlTagNHitShape,
+  kCtrlTagNHitAttack, kCtrlTagNHitSub, kCtrlTagNHitPitch, kCtrlTagNHitDecay,
+  // FX page
+  kCtrlTagLfoShape, kCtrlTagLfoFilterType, kCtrlTagCardFxApply, kCtrlTagFxApplyLabel,
+  kCtrlTagFxApplyRiser, kCtrlTagFxApplyNoise,
   kNumCtrlTags
 };
 
@@ -183,6 +256,19 @@ private:
   /// Apply a factory preset by changing parameters only (never touches the loaded sample).
   /// UI thread only.
   void ApplyPreset(int presetIdx);
+  /// Install a silent stand-in sample so noise-only use works before a real sample is loaded.
+  void InstallPlaceholderSample();
+  /// Common tail of a successful sample load (also used for the placeholder).
+  void CommitLoadedSample(const std::shared_ptr<rvrse::SampleData>& newSample,
+                          double requestedTrimStartMs, double requestedTrimEndMs,
+                          double outputSampleRate, bool realSample);
+  /// Load a noise file for the "MY NOISE" type (background thread).
+  void LoadUserNoiseFromFile(const char* filePath);
+#if IPLUG_EDITOR
+  /// Show / hide the controls of the active page, noise mode and delay time mode.
+  void ApplyUiVisibility(IGraphics* pGraphics);
+  int mLastDelaySyncUi = -1;
+#endif
   /// Set a parameter from the UI thread and refresh its control + notify the host.
   void SetParamFromUI(int paramIdx, double value);
   void QueueSequenceForCurrentTrim();
@@ -243,7 +329,22 @@ private:
   float mLastLush = -1.0f;           ///< Last Lush value sent to processor
   double mLastRiserLength = -1.0;     ///< Last Riser Length sent to processor
   int mLastStretchQuality = -1;       ///< Last Stretch Quality sent to processor
-  int mActiveTab = 0; ///< Editor page: 0 = RISER, 1 = TAIL (UI only, not saved)
+  int mActiveTab = 0; ///< Editor page: 0 = RISER, 1 = TAIL, 2 = NOISE, 3 = FX (UI only, not saved)
+  int mNoiseMode = 0; ///< NOISE page: 0 = riser, 1 = hit (UI only)
+  std::array<int, kNumCtrlTags> mUiPage {};  ///< Page of each control (-1 = always visible)
+  std::array<int, kNumCtrlTags> mUiMode {};  ///< NOISE-page mode of each control (-1 = both)
+
+  // --- Noise riser / noise hit support ---
+  std::atomic<bool> mHasRealSample { false };               ///< false while only the placeholder is loaded
+  std::shared_ptr<rvrse::SampleData> mUserNoise;            ///< "MY NOISE" file (atomic_load/store)
+  std::string mNoiseFilePath;                               ///< Persisted path of the "MY NOISE" file
+  std::atomic<bool> mSelectCustomNoisePending { false };    ///< Loader asks the UI thread to pick MY NOISE
+  rvrse::NoiseHitSettings mLastNoiseHit;                    ///< Last noise hit settings sent to the processor
+  double mLastNoiseHitBpm = -1.0;
+  bool mHasLastNoiseHit = false;
+  std::shared_ptr<rvrse::SampleData> mNoiseHitVoice;        ///< Audio thread copy of the rendered noise hit
+  int mNoiseHitPos = -1;                                    ///< Audio thread: read position of the noise hit
+  rvrse::EHitSource mHitSourceMode = rvrse::kHitSample;     ///< Audio thread: current Hit source
   int mLastReverbCharacter = -1;      ///< Last reverb character sent to processor
   rvrse::ShapeSettings mLastShape;    ///< Last shape settings sent to processor
   bool mHasLastShape = false;         ///< Whether mLastShape has been sent at least once

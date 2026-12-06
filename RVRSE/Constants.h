@@ -106,10 +106,11 @@ enum ETensionTarget
 {
   kTensionOff    = 0, ///< No modulation
   kTensionVolume = 1, ///< LFO modulates riser volume (pulsing)
-  kTensionFilter = 2  ///< LFO modulates a low-pass filter cutoff (breathing)
+  kTensionFilter = 2, ///< LFO modulates a filter cutoff (breathing)
+  kTensionPan    = 3  ///< LFO sweeps the stereo position
 };
 
-constexpr int kNumTensionTargets = 3;
+constexpr int kNumTensionTargets = 4;
 constexpr int kTensionTargetDefault = kTensionOff;
 
 constexpr int kNumTensionRates = 4;

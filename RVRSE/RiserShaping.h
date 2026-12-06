@@ -8,6 +8,8 @@
 /// Offline only — they allocate and loop over whole buffers.
 
 #include "Constants.h"
+#include "NoiseGenerator.h"
+#include "RiserFx.h"
 #include "TransitionTiming.h"
 
 #include <algorithm>
@@ -28,6 +30,17 @@ struct ShapeSettings
   bool mPostTail = false;
   ELoudnessMode mLoudness = kLoudnessOff;
   double mBeatsPerBar = 4.0; ///< From the host time signature (numerator × 4 / denominator)
+
+  // --- Added with the noise riser / FX rework (defaults reproduce the original sound) ---
+  ELfoShape mLfoShape = kLfoSine;
+  EFxFilterType mLfoFilterType = kFxFilterLowPass;
+  bool mRiserOn = true;        ///< Sample riser layer (off = silent, timing is kept)
+  bool mFxOn = true;           ///< Master switch of the FX page (Tension LFO + Gate)
+  bool mFxApplyRiser = true;   ///< FX act on the sample riser
+  bool mFxApplyNoise = true;   ///< FX act on the noise riser
+  NoiseSettings mNoise;        ///< Noise riser layer
+  DelaySettings mDelay;        ///< Delay (riser; noise when mNoise.mFxDelay)
+  ReverbFxSettings mReverbFx;  ///< Decay / pre-delay / cuts / mix around the reverb
 };
 
 /// True when two shape settings would produce the same audio.
@@ -40,7 +53,12 @@ inline bool SameShape(const ShapeSettings& a, const ShapeSettings& b)
          a.mGateRateIdx == b.mGateRateIdx &&
          a.mPostTail == b.mPostTail &&
          a.mLoudness == b.mLoudness &&
-         std::abs(a.mBeatsPerBar - b.mBeatsPerBar) < 1e-9;
+         std::abs(a.mBeatsPerBar - b.mBeatsPerBar) < 1e-9 &&
+         a.mLfoShape == b.mLfoShape && a.mLfoFilterType == b.mLfoFilterType &&
+         a.mRiserOn == b.mRiserOn && a.mFxOn == b.mFxOn &&
+         a.mFxApplyRiser == b.mFxApplyRiser && a.mFxApplyNoise == b.mFxApplyNoise &&
+         SameNoise(a.mNoise, b.mNoise) && SameDelay(a.mDelay, b.mDelay) &&
+         SameReverbFx(a.mReverbFx, b.mReverbFx);
 }
 
 inline double GetTensionRateBeats(int rateIdx)
