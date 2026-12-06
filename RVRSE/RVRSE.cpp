@@ -1391,10 +1391,42 @@ RVRSE::RVRSE(const InstanceInfo& info)
     pGraphics->SetLayoutOnResize(true);
     pGraphics->EnableMouseOver(true);
     pGraphics->EnableTooltips(true);
-    pGraphics->LoadFont("Roboto-Regular", ROBOTO_FN);
-    pGraphics->LoadFont("Roboto-Bold", ROBOTO_FN);
+    pGraphics->EnableMouseOver(true);
+    pGraphics->SetKeyHandlerFunc([pGraphics](const IKeyPress& key, bool isUp) {
+      if (isUp || (key.VK != kVK_UP && key.VK != kVK_DOWN))
+        return false;
+
+      const int hoveredIdx = pGraphics->GetMouseOver();
+      IControl* hovered = hoveredIdx >= 0 ? pGraphics->GetControl(hoveredIdx) : nullptr;
+      if (!hovered)
+        return false;
+
+      // Containers (number box, menu) hover a child without a parameter: use the control
+      // that owns the parameter and contains the child.
+      IControl* target = hovered->GetParamIdx() >= 0 ? hovered : nullptr;
+      for (int i = 0; !target && i < pGraphics->NControls(); ++i)
+      {
+        IControl* candidate = pGraphics->GetControl(i);
+        if (candidate && candidate->GetParamIdx() >= 0 &&
+            candidate->GetRECT().Contains(hovered->GetRECT().MW(), hovered->GetRECT().MH()))
+          target = candidate;
+      }
+
+      return StepControlParam(target, key.VK == kVK_UP ? 1 : -1, key.S || key.C);
+    });
     pGraphics->AttachCornerResizer(EUIResizerMode::Size, true);
-    pGraphics->AttachBackground(nullptr);
+    pGraphics->LoadFont("Roboto-Regular", ROBOTO_FN);
+    pGraphics->LoadFont("Roboto-Bold", ROBOTO_BOLD_FN);
+
+    // Reset waveform tracking so OnIdle re-feeds data to the new controls
+    mWaveformLastRiser.reset();
+    mWaveformLastCommittedHit.reset();
+    mWaveformLastSourceHit.reset();
+    mWaveformLastCommittedTrimStart = -1;
+    mWaveformLastCommittedTrimEnd = -1;
+
+    // Main background
+    pGraphics->AttachPanelBackground(kColorDark);
     pGraphics->AttachControl(new DropBackgroundControl(b, this), kCtrlTagDropOverlay);
 
     // Helper: draw a filled rounded rect panel
