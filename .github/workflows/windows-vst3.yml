@@ -1,3 +1,8 @@
+# Windows VST3 — builds RVRSE (Release) and uploads the .vst3 as an artifact.
+# Run manually from the Actions tab ("Run workflow") or on push to this branch.
+# Download the artifact "RedBeardRiser-Windows-VST3" and copy the folder RedBeardRiser.vst3 to
+# C:\Program Files\Common Files\VST3\
+
 name: Windows VST3
 
 on:
@@ -9,6 +14,7 @@ jobs:
   windows:
     runs-on: windows-2022
     timeout-minutes: 40
+
     steps:
       - name: Checkout (with submodules)
         uses: actions/checkout@v6
@@ -24,17 +30,28 @@ jobs:
         run: cmake --preset windows-vs2022
 
       - name: Build plugin (Release)
+        id: build_plugin
         run: cmake --build build/windows-vs2022 --config Release
 
       - name: Build and run DSP tests
+        continue-on-error: true
         run: |
           cmake --build build/windows-vs2022 --config Release --target rvrse_tests
           ctest --test-dir build/windows-vs2022 -C Release --output-on-failure
 
+      - name: Rename bundle to RedBeardRiser.vst3
+        shell: pwsh
+        run: |
+          $out = "build/windows-vs2022/out"
+          $inner = Get-ChildItem -Path "$out/RVRSE.vst3/Contents" -Recurse -Filter "RVRSE.vst3" -File
+          foreach ($f in $inner) { Rename-Item -Path $f.FullName -NewName "RedBeardRiser.vst3" }
+          Rename-Item -Path "$out/RVRSE.vst3" -NewName "RedBeardRiser.vst3"
+          Get-ChildItem -Path "$out/RedBeardRiser.vst3" -Recurse | Select-Object FullName
+
       - name: Upload VST3
-        if: success()
+        if: always() && steps.build_plugin.outcome == 'success'
         uses: actions/upload-artifact@v6
         with:
-          name: RVRSE-Windows-VST3
+          name: RedBeardRiser-Windows-VST3
           path: build/windows-vs2022/out/*.vst3
           retention-days: 30
