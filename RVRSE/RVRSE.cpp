@@ -1395,7 +1395,14 @@ RVRSE::RVRSE(const InstanceInfo& info)
     pGraphics->LoadFont("Roboto-Bold", ROBOTO_FN);
     pGraphics->AttachCornerResizer(EUIResizerMode::Size, true);
     pGraphics->AttachBackground(nullptr);
-    pGraphics->AttachControl(new DropBackgroundControl(b), kCtrlTagDropOverlay);
+    pGraphics->AttachControl(new DropBackgroundControl(b, this), kCtrlTagDropOverlay);
+
+    // Helper: draw a filled rounded rect panel
+    auto MakeRoundedPanel = [](const IRECT& bounds, const IColor& color, float radius) {
+      return new ILambdaControl(bounds, [color, radius](ILambdaControl* pCaller, IGraphics& g, IRECT& r) {
+        g.FillRoundRect(color, r, radius);
+      }, DEFAULT_ANIMATION_DURATION, false, false);
+    };
 
     const auto rect = [&](int tag) { return R[static_cast<size_t>(tag)]; };
 
